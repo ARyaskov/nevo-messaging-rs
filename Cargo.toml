@@ -27,7 +27,7 @@ bytes = "1"
 flate2 = { version = "1", optional = true }
 futures = "0.3"
 memchr = "2"
-metrics = { version = "0.24", optional = true }
+metrics = { version = "0.25", optional = true }
 rand = "0.10"
 rmp-serde = { version = "1.3", optional = true }
 # Not used directly: floors the TLS stack async-nats pulls in (RUSTSEC-2026-0285/0346/0348/0349).

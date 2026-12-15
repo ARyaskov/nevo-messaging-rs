@@ -733,13 +733,15 @@ impl<T: Transport> Client<T> {
                 let (codec, raw) = core.unpack(&inbound)?;
                 let value = Core::unwrap_response::<R>(codec, &raw, &service)?;
                 if let Some(key) = &cache_key {
-                    core.cache.insert(
+                    core.cache.insert_for(
                         key,
                         IdempotencyEntry {
                             codec,
                             payload: raw,
                             fingerprint,
                         },
+                        &encoded.method,
+                        false,
                     );
                 }
                 metrics::increment(

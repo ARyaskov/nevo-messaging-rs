@@ -647,7 +647,11 @@ impl Router {
         };
         let mut lease = None;
         if let Some(key) = &idem_key {
-            match self.idempotency.begin(key, fingerprint.as_deref()).await {
+            match self
+                .idempotency
+                .begin_for(key, fingerprint.as_deref(), &method)
+                .await
+            {
                 Ok(Begin::Hit(entry)) => {
                     self.record_outcome(Some(&method), None, started);
                     return entry.payload;

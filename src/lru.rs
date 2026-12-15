@@ -6,6 +6,7 @@ struct Slot<V> {
     value: V,
     expires_at: Instant,
     touched: u64,
+    weight: usize,
 }
 
 /// A bounded least-recently-used map whose entries also expire after a TTL.
@@ -15,6 +16,8 @@ pub struct TtlLru<V> {
     order: BTreeMap<u64, String>,
     seq: u64,
     max_entries: usize,
+    max_bytes: usize,
+    bytes: usize,
     ttl: Duration,
 }
 
@@ -26,7 +29,33 @@ impl<V> TtlLru<V> {
             seq: 0,
             max_entries: max_entries.max(1),
             ttl,
+            max_bytes: usize::MAX,
+            bytes: 0,
         }
+    }
+
+    pub fn with_byte_limit(mut self, limit: usize) -> Self {
+        self.max_bytes = limit;
+        self
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn prune(&mut self) {
+        let now = Instant::now();
+        let Self {
+            map, order, bytes, ..
+        } = self;
+        map.retain(|_, slot| {
+            if now >= slot.expires_at {
+                order.remove(&slot.touched);
+                *bytes -= slot.weight;
+                return false;
+            }
+            true
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -48,7 +77,7 @@ impl<V> TtlLru<V> {
     }
 
     fn evict_expired(&mut self, key: &str, now: Instant) -> bool {
-        let expired = self.map.get(key).is_some_and(|slot| now > slot.expires_at);
+        let expired = self.map.get(key).is_some_and(|slot| now >= slot.expires_at);
         if expired {
             self.remove(key);
         }
@@ -67,45 +96,47 @@ impl<V> TtlLru<V> {
     }
 
     pub fn insert(&mut self, key: impl Into<String>, value: V) {
-        let key = key.into();
-        let now = Instant::now();
-        let seq = self.next_seq();
-        if let Some(slot) = self.map.get_mut(&key) {
-            self.order.remove(&slot.touched);
-            slot.value = value;
-            slot.expires_at = now + self.ttl;
-            slot.touched = seq;
-            self.order.insert(seq, key);
+        self.insert_weighted(key.into(), value, 0);
+    }
+
+    pub fn insert_weighted(&mut self, key: String, value: V, weight: usize) {
+        self.remove(&key);
+        if weight > self.max_bytes {
             return;
         }
+        while self.map.len() >= self.max_entries || self.bytes > self.max_bytes - weight {
+            let Some((_, victim)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some(slot) = self.map.remove(&victim) {
+                self.bytes -= slot.weight;
+            }
+        }
+        let touched = self.next_seq();
+        self.bytes += weight;
         self.map.insert(
             key.clone(),
             Slot {
                 value,
-                expires_at: now + self.ttl,
-                touched: seq,
+                expires_at: Instant::now() + self.ttl,
+                touched,
+                weight,
             },
         );
-        self.order.insert(seq, key);
-        while self.map.len() > self.max_entries {
-            let Some((&oldest, _)) = self.order.iter().next() else {
-                break;
-            };
-            if let Some(key) = self.order.remove(&oldest) {
-                self.map.remove(&key);
-            }
-        }
+        self.order.insert(touched, key);
     }
 
     pub fn remove(&mut self, key: &str) -> Option<V> {
         let slot = self.map.remove(key)?;
         self.order.remove(&slot.touched);
+        self.bytes -= slot.weight;
         Some(slot.value)
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+        self.bytes = 0;
     }
 }
 

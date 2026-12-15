@@ -178,3 +178,21 @@ A local broker: `docker run --rm -p 4222:4222 nats:2 -js`.
 ## License
 
 MIT, see [LICENSE](./LICENSE).
+
+### Response cache limits
+
+Configure the client and each router independently with `IdempotencyConfig`.
+The defaults are 10,000 entries, 64 MiB per cache, 4 MiB per response, a
+five-minute TTL and a 30-second cleanup interval. The byte budget counts
+encoded response length, fingerprint length and both copies of the key.
+It excludes allocator overhead, in-flight operations and external storage.
+Use `max_bytes`, `max_entry_bytes`, `method_limit("items.list@v1", bytes)`
+and `cleanup_interval` to adjust these limits. Periodic cleanup runs on
+Tokio after insertion. A zero interval keeps lazy expiration only.
+
+An oversized response skips the client cache. A local-only router retains
+a small completion marker and returns non-retryable `IdempotentReplay` on a
+duplicate. A key too large for its marker is rejected before execution.
+With a shared store the full result remains available there. Local entries
+and markers can be evicted under pressure or expire, and do not survive a
+restart.

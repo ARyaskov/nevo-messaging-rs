@@ -18,6 +18,12 @@ use crate::lru::TtlLru;
 pub struct IdempotencyConfig {
     pub enabled: bool,
     pub max_entries: usize,
+    /// Budget for retained response bytes, fingerprints and indexed keys.
+    pub max_bytes: usize,
+    pub max_entry_bytes: usize,
+    pub cleanup_interval: Duration,
+    /// Overrides the payload limit for a versioned method.
+    pub method_limits: HashMap<String, usize>,
     pub ttl: Duration,
 }
 
@@ -26,6 +32,10 @@ impl Default for IdempotencyConfig {
         Self {
             enabled: true,
             max_entries: 10_000,
+            max_bytes: 64 * 1024 * 1024,
+            max_entry_bytes: crate::wire::DEFAULT_MAX_PAYLOAD_BYTES,
+            cleanup_interval: Duration::from_secs(30),
+            method_limits: HashMap::new(),
             ttl: Duration::from_secs(5 * 60),
         }
     }
@@ -45,6 +55,27 @@ impl IdempotencyConfig {
 
     pub fn max_entries(mut self, max: usize) -> Self {
         self.max_entries = max;
+        self
+    }
+
+    pub fn max_bytes(mut self, bytes: usize) -> Self {
+        self.max_bytes = bytes;
+        self
+    }
+
+    pub fn max_entry_bytes(mut self, bytes: usize) -> Self {
+        self.max_entry_bytes = bytes;
+        self
+    }
+
+    pub fn method_limit(mut self, method: impl Into<String>, bytes: usize) -> Self {
+        self.method_limits.insert(method.into(), bytes);
+        self
+    }
+
+    /// Zero disables periodic pruning. Expiry on access remains active.
+    pub fn cleanup_interval(mut self, interval: Duration) -> Self {
+        self.cleanup_interval = interval;
         self
     }
 
@@ -101,36 +132,128 @@ pub struct IdempotencyEntry {
     pub fingerprint: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+enum Cached {
+    Reply(IdempotencyEntry),
+    Completed(Option<String>),
+}
+
+impl Cached {
+    fn resolve(self, fingerprint: Option<&str>) -> Result<Begin<'static>> {
+        match self {
+            Self::Reply(entry) => Ok(settle(entry, fingerprint)),
+            Self::Completed(fp) if conflicts(fp.as_deref(), fingerprint) => Ok(Begin::Conflict),
+            Self::Completed(_) => Err(Error::new(
+                ErrorCode::IdempotentReplay,
+                "Operation completed but its response exceeded the local cache limit",
+            )
+            .with_retryable(false)),
+        }
+    }
+}
+
 /// In-process cache of response envelopes keyed by [`client_key`].
 #[derive(Debug)]
 pub struct ResponseCache {
-    enabled: bool,
-    inner: Mutex<TtlLru<IdempotencyEntry>>,
+    config: IdempotencyConfig,
+    inner: Arc<Mutex<TtlLru<Cached>>>,
+    cleaner: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ResponseCache {
+    fn drop(&mut self) {
+        if let Some(task) = self.cleaner.get_mut().unwrap().take() {
+            task.abort();
+        }
+    }
 }
 
 impl ResponseCache {
     pub fn new(config: &IdempotencyConfig) -> Self {
         Self {
-            enabled: config.enabled,
-            inner: Mutex::new(TtlLru::new(config.max_entries, config.ttl)),
+            config: config.clone(),
+            inner: Arc::new(Mutex::new(
+                TtlLru::new(config.max_entries, config.ttl).with_byte_limit(config.max_bytes),
+            )),
+            cleaner: Mutex::new(None),
         }
+    }
+
+    // Routers may be constructed before entering a runtime.
+    fn start_cleanup(&self) {
+        let interval = self.config.cleanup_interval;
+        if interval.is_zero() {
+            return;
+        }
+        let mut task = self.cleaner.lock().unwrap();
+        if task.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let cache = Arc::downgrade(&self.inner);
+            *task = Some(runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let Some(cache) = cache.upgrade() else { break };
+                    cache.lock().unwrap().prune();
+                }
+            }));
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.inner.lock().unwrap().bytes()
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.config.enabled
     }
 
     pub fn get(&self, key: &str) -> Option<IdempotencyEntry> {
-        if !self.enabled {
-            return None;
+        match self.inner.lock().unwrap().get(key)? {
+            Cached::Reply(entry) => Some(entry.clone()),
+            Cached::Completed(_) => None,
         }
-        self.inner.lock().unwrap().get(key).cloned()
     }
 
     pub fn insert(&self, key: &str, entry: IdempotencyEntry) {
-        if self.enabled {
-            self.inner.lock().unwrap().insert(key, entry);
+        self.insert_for(key, entry, "", false);
+    }
+
+    pub(crate) fn insert_for(
+        &self,
+        key: &str,
+        entry: IdempotencyEntry,
+        method: &str,
+        mark_completed: bool,
+    ) {
+        if !self.is_enabled() {
+            return;
         }
+        let limit = self
+            .config
+            .method_limits
+            .get(method)
+            .copied()
+            .unwrap_or(self.config.max_entry_bytes);
+        let overhead = key
+            .len()
+            .saturating_mul(2)
+            .saturating_add(entry.fingerprint.as_ref().map_or(0, String::len));
+        let bytes = entry.payload.len().saturating_add(overhead);
+        let (value, weight) = if entry.payload.len() <= limit && bytes <= self.config.max_bytes {
+            (Cached::Reply(entry), bytes)
+        } else if mark_completed {
+            (Cached::Completed(entry.fingerprint), overhead)
+        } else {
+            self.remove(key);
+            return;
+        };
+        self.start_cleanup();
+        self.inner
+            .lock()
+            .unwrap()
+            .insert_weighted(key.to_owned(), value, weight);
     }
 
     pub fn remove(&self, key: &str) -> bool {
@@ -212,7 +335,7 @@ pub enum Begin<'a> {
 
 #[derive(Debug, Clone)]
 enum Settled {
-    Done(IdempotencyEntry),
+    Done(Cached),
     Released,
 }
 
@@ -220,7 +343,7 @@ type Lease = (uuid::Uuid, watch::Sender<Option<Settled>>);
 
 /// L1 cache + in-process single-flight + optional distributed claim.
 pub struct TwoTierIdempotency {
-    l1: Option<Mutex<TtlLru<IdempotencyEntry>>>,
+    l1: Option<ResponseCache>,
     distributed: Option<Arc<dyn IdempotencyStore>>,
     ttl: Duration,
     await_timeout: Duration,
@@ -252,9 +375,7 @@ fn settle(entry: IdempotencyEntry, fingerprint: Option<&str>) -> Begin<'static> 
 impl TwoTierIdempotency {
     pub fn new(config: &IdempotencyConfig, distributed: Option<Arc<dyn IdempotencyStore>>) -> Self {
         Self {
-            l1: config
-                .enabled
-                .then(|| Mutex::new(TtlLru::new(config.max_entries, config.ttl))),
+            l1: config.enabled.then(|| ResponseCache::new(config)),
             distributed,
             ttl: config.ttl,
             await_timeout: Duration::from_secs(5),
@@ -266,13 +387,13 @@ impl TwoTierIdempotency {
         self.l1.is_some() || self.distributed.is_some()
     }
 
-    fn l1_get(&self, key: &str) -> Option<IdempotencyEntry> {
-        self.l1.as_ref()?.lock().unwrap().get(key).cloned()
+    fn l1_get(&self, key: &str) -> Option<Cached> {
+        self.l1.as_ref()?.inner.lock().unwrap().get(key).cloned()
     }
 
-    fn l1_set(&self, key: &str, entry: &IdempotencyEntry) {
+    fn l1_set(&self, key: &str, entry: &IdempotencyEntry, method: &str) {
         if let Some(l1) = &self.l1 {
-            l1.lock().unwrap().insert(key, entry.clone());
+            l1.insert_for(key, entry.clone(), method, self.distributed.is_none());
         }
     }
 
@@ -297,11 +418,32 @@ impl TwoTierIdempotency {
 
     /// Reserve execution. Dropping the returned lease wakes local waiters.
     pub async fn begin<'a>(&'a self, key: &'a str, fingerprint: Option<&str>) -> Result<Begin<'a>> {
+        self.begin_for(key, fingerprint, "").await
+    }
+
+    pub(crate) async fn begin_for<'a>(
+        &'a self,
+        key: &'a str,
+        fingerprint: Option<&str>,
+        method: &'a str,
+    ) -> Result<Begin<'a>> {
         if key.is_empty() || !self.is_enabled() {
             return Ok(Begin::Execute(None));
         }
+        // Ensure that even an oversized result can leave a completion marker.
+        if self.distributed.is_none()
+            && let Some(l1) = &self.l1
+        {
+            let required = key
+                .len()
+                .saturating_mul(2)
+                .saturating_add(fingerprint.map_or(0, str::len));
+            if required > l1.config.max_bytes {
+                return Err(Error::payload_too_large(required, l1.config.max_bytes));
+            }
+        }
         if let Some(entry) = self.l1_get(key) {
-            return Ok(settle(entry, fingerprint));
+            return entry.resolve(fingerprint);
         }
         let owner = uuid::Uuid::now_v7();
         loop {
@@ -318,7 +460,7 @@ impl TwoTierIdempotency {
                 }
             };
             match outcome {
-                Some(Settled::Done(entry)) => return Ok(settle(entry, fingerprint)),
+                Some(Settled::Done(entry)) => return entry.resolve(fingerprint),
                 Some(Settled::Released) | None => continue,
             }
         }
@@ -327,11 +469,12 @@ impl TwoTierIdempotency {
             runtime: self,
             key,
             owner,
+            method,
             settled: false,
         };
         if let Some(entry) = self.l1_get(key) {
             lease.settle(Settled::Done(entry.clone()));
-            return Ok(settle(entry, fingerprint));
+            return entry.resolve(fingerprint);
         }
         if let Some(store) = &self.distributed {
             let claimed = async {
@@ -352,8 +495,8 @@ impl TwoTierIdempotency {
             .await;
             match claimed {
                 Ok(Some(existing)) => {
-                    self.l1_set(key, &existing);
-                    lease.settle(Settled::Done(existing.clone()));
+                    self.l1_set(key, &existing, method);
+                    lease.settle(Settled::Done(Cached::Reply(existing.clone())));
                     return Ok(settle(existing, fingerprint));
                 }
                 Ok(None) => {}
@@ -370,6 +513,7 @@ impl TwoTierIdempotency {
 pub struct ExecutionLease<'a> {
     runtime: &'a TwoTierIdempotency,
     key: &'a str,
+    method: &'a str,
     owner: uuid::Uuid,
     settled: bool,
 }
@@ -393,8 +537,8 @@ impl ExecutionLease<'_> {
                 }
             }
         }
-        self.runtime.l1_set(self.key, &entry);
-        self.settle(Settled::Done(entry));
+        self.runtime.l1_set(self.key, &entry, self.method);
+        self.settle(Settled::Done(Cached::Reply(entry)));
     }
 
     pub async fn release(self) {
@@ -426,6 +570,80 @@ mod tests {
             payload: Bytes::from(tag.to_owned()),
             fingerprint: Some("fp".into()),
         }
+    }
+
+    #[test]
+    fn cache_accounts_for_eviction_replacement_and_clear() {
+        let cache = ResponseCache::new(&IdempotencyConfig::new().max_bytes(12));
+        cache.insert("a", entry("aa"));
+        cache.insert("b", entry("bb"));
+        assert_eq!(cache.bytes(), 12);
+        assert!(cache.get("a").is_some());
+        cache.insert("c", entry("cc"));
+        assert!(cache.get("b").is_none());
+        cache.insert("c", entry("x"));
+        assert_eq!(cache.bytes(), 11);
+        cache.insert("c", entry("oversized"));
+        assert_eq!(cache.bytes(), 6);
+        assert!(cache.remove("a"));
+        assert_eq!(cache.bytes(), 0);
+        cache.insert("d", entry("yy"));
+        cache.clear();
+        assert_eq!(cache.bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn cleanup_reclaims_idle_entries_without_lookup() {
+        let cache = ResponseCache::new(
+            &IdempotencyConfig::new()
+                .ttl(Duration::from_millis(5))
+                .cleanup_interval(Duration::from_millis(5)),
+        );
+        cache.insert("a", entry("body"));
+        assert!(cache.bytes() > 0);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while cache.bytes() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_results_leave_a_bounded_marker_only_for_local_execution() {
+        let config = IdempotencyConfig::new()
+            .max_bytes(20)
+            .method_limit("save@v1", 1);
+        let cache = ResponseCache::new(&config);
+        cache.insert_for("a", entry("body"), "save@v1", false);
+        assert!(cache.is_empty());
+        cache.insert_for("a", entry("body"), "save@v2", false);
+        assert_eq!(cache.get("a"), Some(entry("body")));
+        let runtime = TwoTierIdempotency::new(&config, None);
+        let Begin::Execute(Some(lease)) =
+            runtime.begin_for("a", Some("fp"), "save@v1").await.unwrap()
+        else {
+            panic!()
+        };
+        lease.commit(entry("body")).await;
+        assert_eq!(
+            runtime.begin("a", Some("fp")).await.unwrap_err().code(),
+            ErrorCode::IdempotentReplay
+        );
+        assert!(matches!(
+            runtime.begin("a", Some("other")).await.unwrap(),
+            Begin::Conflict
+        ));
+        assert_eq!(
+            runtime
+                .begin("longer-than-the-limit", None)
+                .await
+                .unwrap_err()
+                .code(),
+            ErrorCode::PayloadTooLarge
+        );
     }
 
     struct PendingStore;

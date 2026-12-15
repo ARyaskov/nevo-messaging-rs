@@ -54,6 +54,9 @@ where
             outcome = pending.next(), if !pending.is_empty() => match outcome {
                 Some(Ok(value)) => return Ok(value),
                 Some(Err(err)) => {
+                    if err.retryable_hint() == Some(false) {
+                        return Err(err);
+                    }
                     failures += 1;
                     if failures >= copies {
                         return Err(err);

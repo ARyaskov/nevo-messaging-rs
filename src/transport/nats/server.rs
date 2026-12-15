@@ -288,7 +288,14 @@ async fn pump(
             // racing this task still waits for the reply to be published.
             let _guard = router.inflight().enter();
             let reply = message.reply.clone();
-            let outbound = router.handle(from_message(message)).await;
+            let inbound = from_message(message);
+            let scatter = inbound.subject.strip_suffix(".scatter") == Some(router.request_topic())
+                || inbound.header(super::subject::LEGACY_SCATTER_HEADER) == Some("1");
+            let outbound = if scatter {
+                router.handle_scatter(inbound).await
+            } else {
+                router.handle(inbound).await
+            };
             let Some(reply) = reply else {
                 return;
             };

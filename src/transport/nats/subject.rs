@@ -4,6 +4,9 @@
 
 use crate::wire::{BROADCAST_TOPIC, EVENTS_SUFFIX, Method, SUBSCRIPTION_SUFFIX};
 
+/// Identifies a legacy scatter request sent on the ordinary RPC subject.
+pub(super) const LEGACY_SCATTER_HEADER: &str = "nevo-legacy-scatter";
+
 pub fn request_subject(service: &str) -> String {
     format!("{service}{EVENTS_SUFFIX}")
 }

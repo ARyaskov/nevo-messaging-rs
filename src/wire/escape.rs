@@ -196,7 +196,7 @@ impl<S: Serializer> Serializer for Escaping<S> {
         name: &'static str,
         value: &T,
     ) -> Result<S::Ok, S::Error> {
-        if name == BIGINT_NEWTYPE {
+        if name == BIGINT_NEWTYPE || name == super::RAW_RESULT {
             value.serialize(self.inner)
         } else {
             let wrapped = self.wrap(value);

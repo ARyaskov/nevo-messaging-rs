@@ -275,3 +275,57 @@ async fn scatter_and_stream_bound_setup() {
     assert_eq!(stream.unwrap_err().code(), ErrorCode::Timeout);
     client.close(Duration::from_secs(1)).await.unwrap();
 }
+
+#[tokio::test]
+async fn mutations_do_not_inherit_unsafe_retries_or_hedges() {
+    use nevo_messaging::CallSafety;
+    let mut client = TestTransport::client(Reply::Unavailable);
+    let _ = client
+        .query::<_, u32>("service", "save", &())
+        .await
+        .unwrap_err();
+    assert_eq!(client.transport().attempts.lock().unwrap().len(), 1);
+    client = Client::new(
+        TestTransport {
+            reply: Reply::Unavailable,
+            attempts: Mutex::new(Vec::new()),
+            sends: AtomicUsize::new(0),
+        },
+        ClientConfig::new()
+            .codec(Codec::Json)
+            .retry(immediate_retry().max_attempts(2))
+            .hedge(HedgePolicy::new(3, Duration::ZERO))
+            .method_safety("service", "save", CallSafety::SingleAttempt)
+            .method_safety("service", "save@v2", CallSafety::IdempotentWrite),
+    );
+    let _ = client
+        .query::<_, u32>("service", "save", &())
+        .await
+        .unwrap_err();
+    assert_eq!(client.transport().attempts.lock().unwrap().len(), 1);
+    let options = CallOptions::new().version("v2");
+    let error = client
+        .query_with::<_, u32>("service", "save", &(), options.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::BadRequest);
+    assert_eq!(client.transport().attempts.lock().unwrap().len(), 1);
+    let _ = client
+        .query_with::<_, u32>("service", "save", &(), options.idempotency_key("key"))
+        .await
+        .unwrap_err();
+    let attempts = client.transport().attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 3);
+    for attempt in &attempts[1..] {
+        assert_eq!(
+            attempt
+                .request
+                .meta
+                .as_ref()
+                .unwrap()
+                .idempotency_key
+                .as_deref(),
+            Some("key")
+        );
+    }
+}

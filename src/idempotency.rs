@@ -22,6 +22,8 @@ pub struct IdempotencyConfig {
     pub max_bytes: usize,
     pub max_entry_bytes: usize,
     pub cleanup_interval: Duration,
+    /// Maximum wait for a pending owner or a single storage operation.
+    pub await_timeout: Duration,
     /// Overrides the payload limit for a versioned method.
     pub method_limits: HashMap<String, usize>,
     pub ttl: Duration,
@@ -35,6 +37,7 @@ impl Default for IdempotencyConfig {
             max_bytes: 64 * 1024 * 1024,
             max_entry_bytes: crate::wire::DEFAULT_MAX_PAYLOAD_BYTES,
             cleanup_interval: Duration::from_secs(30),
+            await_timeout: Duration::from_secs(5),
             method_limits: HashMap::new(),
             ttl: Duration::from_secs(5 * 60),
         }
@@ -76,6 +79,11 @@ impl IdempotencyConfig {
     /// Zero disables periodic pruning. Expiry on access remains active.
     pub fn cleanup_interval(mut self, interval: Duration) -> Self {
         self.cleanup_interval = interval;
+        self
+    }
+
+    pub fn await_timeout(mut self, timeout: Duration) -> Self {
+        self.await_timeout = timeout;
         self
     }
 
@@ -336,6 +344,7 @@ pub enum Begin<'a> {
 #[derive(Debug, Clone)]
 enum Settled {
     Done(Cached),
+    Failed(CommitFailure),
     Released,
 }
 
@@ -378,7 +387,7 @@ impl TwoTierIdempotency {
             l1: config.enabled.then(|| ResponseCache::new(config)),
             distributed,
             ttl: config.ttl,
-            await_timeout: Duration::from_secs(5),
+            await_timeout: config.await_timeout,
             leases: Mutex::new(HashMap::new()),
         }
     }
@@ -445,6 +454,11 @@ impl TwoTierIdempotency {
         if let Some(entry) = self.l1_get(key) {
             return entry.resolve(fingerprint);
         }
+        let deadline = tokio::time::Instant::now() + self.await_timeout;
+        let pending = || {
+            Error::new(ErrorCode::Timeout, "Idempotency owner is still pending")
+                .with_retryable(true)
+        };
         let owner = uuid::Uuid::now_v7();
         loop {
             let Some(mut rx) = self.try_lead(key, owner) else {
@@ -455,12 +469,17 @@ impl TwoTierIdempotency {
                 if let Some(outcome) = current {
                     break Some(outcome);
                 }
-                if rx.changed().await.is_err() {
+                if tokio::time::timeout_at(deadline, rx.changed())
+                    .await
+                    .map_err(|_| pending())?
+                    .is_err()
+                {
                     break None;
                 }
             };
             match outcome {
                 Some(Settled::Done(entry)) => return entry.resolve(fingerprint),
+                Some(Settled::Failed(failure)) => return Err(failure.into_error()),
                 Some(Settled::Released) | None => continue,
             }
         }
@@ -477,22 +496,22 @@ impl TwoTierIdempotency {
             return entry.resolve(fingerprint);
         }
         if let Some(store) = &self.distributed {
-            let claimed = async {
+            let claimed = tokio::time::timeout_at(deadline, async {
                 match store.claim(key, owner, self.ttl).await? {
                     Claim::Acquired => Ok(None),
                     Claim::Lost {
                         existing: Some(existing),
                     } => Ok(Some(existing)),
                     Claim::Lost { existing: None } => {
-                        let entry = store.await_result(key, self.await_timeout).await?;
-                        entry.map(Some).ok_or_else(|| {
-                            Error::new(ErrorCode::Timeout, "Idempotency owner is still pending")
-                                .with_retryable(true)
-                        })
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let entry = store.await_result(key, remaining).await?;
+                        entry.map(Some).ok_or_else(pending)
                     }
                 }
-            }
-            .await;
+            })
+            .await
+            .map_err(|_| pending())?;
             match claimed {
                 Ok(Some(existing)) => {
                     self.l1_set(key, &existing, method);
@@ -504,6 +523,30 @@ impl TwoTierIdempotency {
             }
         }
         Ok(Begin::Execute(Some(lease)))
+    }
+}
+
+/// The handler finished, but this owner could not confirm the stored result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CommitFailure {
+    #[error("Reservation ownership was lost")]
+    OwnershipLost,
+    #[error("Result storage is unavailable")]
+    Unavailable,
+    #[error("Result persistence is uncertain")]
+    Unknown,
+}
+
+impl CommitFailure {
+    pub(crate) fn into_error(self) -> Error {
+        let reason = match self {
+            Self::OwnershipLost => "ownershipLost",
+            Self::Unavailable => "unavailable",
+            Self::Unknown => "unknown",
+        };
+        Error::internal("Handler completed but result persistence was not confirmed")
+            .with_detail("idempotencyCommit", reason)
+            .with_retryable(false)
     }
 }
 
@@ -524,28 +567,46 @@ impl ExecutionLease<'_> {
         self.settled = true;
     }
 
-    pub async fn commit(self, entry: IdempotencyEntry) {
+    pub async fn commit(self, entry: IdempotencyEntry) -> std::result::Result<(), CommitFailure> {
         if let Some(store) = &self.runtime.distributed {
-            match store
-                .set(self.key, self.owner, entry.clone(), self.runtime.ttl)
-                .await
+            match tokio::time::timeout(
+                self.runtime.await_timeout,
+                store.set(self.key, self.owner, entry.clone(), self.runtime.ttl),
+            )
+            .await
             {
-                Ok(true) => {}
+                Ok(Ok(true)) => {}
                 outcome => {
-                    tracing::warn!(event = "idem.commit.write.failed", ?outcome);
-                    return;
+                    let failure = match outcome {
+                        Ok(Ok(false)) => CommitFailure::OwnershipLost,
+                        Ok(Err(err)) if err.is_code(ErrorCode::ServiceUnavailable) => {
+                            CommitFailure::Unavailable
+                        }
+                        _ => CommitFailure::Unknown,
+                    };
+                    tracing::warn!(event = "idem.commit.write.failed", %failure);
+                    self.settle(Settled::Failed(failure));
+                    return Err(failure);
                 }
             }
         }
         self.runtime.l1_set(self.key, &entry, self.method);
         self.settle(Settled::Done(Cached::Reply(entry)));
+        Ok(())
     }
 
     pub async fn release(self) {
         if let Some(store) = &self.runtime.distributed
-            && let Err(err) = store.delete(self.key, self.owner).await
+            && !matches!(
+                tokio::time::timeout(
+                    self.runtime.await_timeout,
+                    store.delete(self.key, self.owner)
+                )
+                .await,
+                Ok(Ok(true))
+            )
         {
-            tracing::debug!(event = "idem.release.failed", error = %err);
+            tracing::debug!(event = "idem.release.failed");
         }
         self.settle(Settled::Released);
     }
@@ -627,7 +688,7 @@ mod tests {
         else {
             panic!()
         };
-        lease.commit(entry("body")).await;
+        lease.commit(entry("body")).await.unwrap();
         assert_eq!(
             runtime.begin("a", Some("fp")).await.unwrap_err().code(),
             ErrorCode::IdempotentReplay
@@ -709,7 +770,7 @@ mod tests {
                 );
             })
         };
-        leader.commit(entry("v1")).await;
+        leader.commit(entry("v1")).await.unwrap();
         follower.await.unwrap();
         assert!(matches!(
             idem.begin("k", Some("other")).await.unwrap(),

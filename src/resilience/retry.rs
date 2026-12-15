@@ -70,7 +70,7 @@ impl RetryPolicy {
     }
 
     pub fn should_retry(&self, err: &Error) -> bool {
-        if !self.enabled {
+        if !self.enabled || err.retryable_hint() == Some(false) {
             return false;
         }
         if self.retry_on.contains(&err.code()) {

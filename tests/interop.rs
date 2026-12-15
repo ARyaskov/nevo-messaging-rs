@@ -214,6 +214,10 @@ async fn typescript_and_rust_peers_interoperate() {
 
     let mut peer = Peer::spawn(&url, &rust_service, &ts_service).await;
     let ready = peer.expect("ready").await;
+    eprintln!(
+        "TypeScript peer {} loaded from {}",
+        ready["peerVersion"], ready["peerPath"]
+    );
     let split_subjects = ready["splitSubjects"] == true;
     if std::env::var("NEVO_INTEROP_EXPECT_SPLIT").as_deref() == Ok("1") {
         assert!(
@@ -271,6 +275,11 @@ async fn typescript_and_rust_peers_interoperate() {
     assert_eq!(json_query["id"], "7n");
     assert_eq!(json_query["idType"], "bigint");
     if split_subjects {
+        let replay = peer.expect("typed-replay").await;
+        assert_eq!(replay["uid"], query["uid"]);
+        assert_eq!(replay["big"], query["big"]);
+        assert_eq!(replay["bigType"], "bigint");
+        assert_eq!(replay["tricky"], "@@nevo:tricky");
         assert_eq!(peer.expect("cross-codec-hit").await["header"], "v");
         assert_eq!(peer.expect("scatter").await["count"], 1);
         let replies: Vec<Value> = client

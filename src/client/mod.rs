@@ -38,10 +38,22 @@ use crate::wire::{
     TraceContext, method,
 };
 
+/// Whether the operation can safely be sent more than once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallSafety {
+    /// Suppress all retries and hedges regardless of client settings.
+    SingleAttempt,
+    /// A read may use the configured retry and hedge policies.
+    ReadOnly,
+    /// Sequential retries require a stable application key and shared deduplication.
+    IdempotentWrite,
+}
+
 /// Per-call overrides.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct CallOptions {
+    pub safety: Option<CallSafety>,
     pub version: Option<String>,
     pub idempotency_key: Option<String>,
     pub headers: HashMap<String, String>,
@@ -60,6 +72,11 @@ pub struct CallOptions {
 impl CallOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn safety(mut self, safety: CallSafety) -> Self {
+        self.safety = Some(safety);
+        self
     }
 
     pub fn version(mut self, version: impl Into<String>) -> Self {
@@ -130,6 +147,7 @@ pub struct ClientConfig {
     pub compression: Compression,
     pub max_payload_bytes: usize,
     pub retry: RetryPolicy,
+    pub method_safety: HashMap<(String, String), CallSafety>,
     pub circuit_breaker: CircuitBreakerConfig,
     pub idempotency: IdempotencyConfig,
     pub default_version: String,
@@ -151,7 +169,8 @@ impl Default for ClientConfig {
             codec: Codec::default(),
             compression: Compression::default(),
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
-            retry: RetryPolicy::default(),
+            retry: RetryPolicy::disabled(),
+            method_safety: HashMap::new(),
             circuit_breaker: CircuitBreakerConfig::default(),
             idempotency: IdempotencyConfig::default(),
             default_version: DEFAULT_VERSION.to_owned(),
@@ -212,6 +231,48 @@ impl ClientConfig {
     pub fn max_payload_bytes(mut self, bytes: usize) -> Self {
         self.max_payload_bytes = bytes;
         self
+    }
+
+    /// Register a policy for a service and method. Exact versions take precedence.
+    pub fn method_safety(mut self, service: &str, method: &str, safety: CallSafety) -> Self {
+        self.method_safety
+            .insert((service.to_ascii_lowercase(), method.to_owned()), safety);
+        self
+    }
+
+    fn policies(
+        &self,
+        service: &str,
+        method: &str,
+        opts: &CallOptions,
+    ) -> Result<(RetryPolicy, Option<HedgePolicy>)> {
+        let configured = if self.method_safety.is_empty() {
+            None
+        } else {
+            let versioned = method::with_version(
+                method,
+                opts.version.as_deref().unwrap_or(&self.default_version),
+            );
+            let base = Method::parse(&versioned).name.to_owned();
+            self.method_safety
+                .get(&(service.to_owned(), versioned))
+                .or_else(|| self.method_safety.get(&(service.to_owned(), base)))
+                .copied()
+        };
+        let safety = opts.safety.or(configured);
+        let retry = opts.retry.clone().unwrap_or_else(|| self.retry.clone());
+        match safety {
+            Some(CallSafety::SingleAttempt) => Ok((RetryPolicy::disabled(), None)),
+            Some(CallSafety::IdempotentWrite) => {
+                if opts.idempotency_key.as_deref().is_none_or(str::is_empty) {
+                    return Err(Error::bad_request(
+                        "An idempotent write requires a stable idempotency key",
+                    ));
+                }
+                Ok((retry, None))
+            }
+            Some(CallSafety::ReadOnly) | None => Ok((retry, opts.hedge.or(self.hedge))),
+        }
     }
 
     pub fn retry(mut self, policy: RetryPolicy) -> Self {
@@ -818,6 +879,7 @@ impl<T: Transport> Client<T> {
         let budget = CallBudget::new(&core.config, &opts);
         let service = self.target(service)?;
         let transport = &self.inner.transport;
+        let (retry, hedge_policy) = core.config.policies(&service, method, &opts)?;
         budget.deadline.remaining(&service, method)?;
         // The cache key matches the server key's scope: target service, tenant,
         // versioned method and the idempotency key, so a tenant or version
@@ -865,11 +927,6 @@ impl<T: Transport> Client<T> {
             .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let breaker_key = format!("{service}:{method}");
         core.breaker.before(&breaker_key)?;
-        let retry = opts
-            .retry
-            .clone()
-            .unwrap_or_else(|| core.config.retry.clone());
-        let hedge_policy = opts.hedge.or(core.config.hedge);
 
         let attempt = |attempt: u32, deadline: CallDeadline| {
             let mut call = opts.clone();
@@ -1018,16 +1075,13 @@ impl<T: Transport> Client<T> {
     {
         let core = &self.inner.core;
         let budget = CallBudget::new(&core.config, &opts);
+        let (retry, _) = core.config.policies(service, method, &opts)?;
         let mut opts = opts;
         if opts.idempotency_key.is_none() {
             opts.idempotency_key = Some(uuid::Uuid::now_v7().to_string());
         }
         let breaker_key = format!("{service}:{method}");
         core.breaker.before(&breaker_key)?;
-        let retry = opts
-            .retry
-            .clone()
-            .unwrap_or_else(|| core.config.retry.clone());
         let send = &send;
         let opts = &opts;
         let result = core

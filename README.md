@@ -208,3 +208,33 @@ them with `CallOptions`. Expiration cannot roll back remote work.
 Scatter collection returns replies received within the smaller of
 `max_wait` and the operation budget. Stream setup is deadline-bound,
 then `timeout` applies to each idle interval between replies.
+
+### Retrying across replicas
+
+Clients send once by default. Explicit retry and hedge settings apply to
+unclassified calls. Use `ClientConfig::method_safety` for a service and
+method (an exact version takes precedence) or `CallOptions::safety` for
+one call. `SingleAttempt` suppresses both policies. `ReadOnly` allows the
+configured policies. `IdempotentWrite` requires a nonempty application key
+and allows only sequential retries.
+
+For replicated writes, configure every router with the same atomic
+`IdempotencyStore` scoped to the target service, and mark the method with
+`Router::require_shared_idempotency("orders.save")`. This rejects scatter
+delivery, missing keys and missing storage before execution. Use a unique
+instance ID on every replica for scatter queries. Cache hits preserve the
+stored result and use the new request's UUID, codec and sanitized metadata.
+Existing stored response envelopes remain readable.
+
+`IdempotencyConfig::await_timeout` bounds owner waits and store operations
+(default five seconds). A failed result commit returns a non-retryable
+internal error with `details.idempotencyCommit` set to `ownershipLost`,
+`unavailable` or `unknown`. Reconcile the business outcome before retrying.
+Keep the application key and the business result in the same transaction
+as the mutation in the owning service. A separate store cannot make a
+business write atomic with a cache write or fence an expired worker.
+
+Legacy scatter uses the ordinary RPC subject. Updated Rust clients mark
+these requests with the transport header `nevo-legacy-scatter: 1`. Older
+senders without that marker cannot be distinguished from unary callers.
+Use the dedicated scatter subject when all responders support it.

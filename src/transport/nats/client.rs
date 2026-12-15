@@ -404,10 +404,13 @@ impl Client<Nats> {
                 let encoded =
                     core.encode_request(method, params, MessageType::Query, &opts.call)?;
                 let mut subject = subject::request_subject(&service);
-                if !opts.legacy_subject {
+                let mut outbound = encoded.outbound();
+                if opts.legacy_subject {
+                    outbound = outbound.header(subject::LEGACY_SCATTER_HEADER, "1");
+                } else {
                     subject = super::subject::scatter_subject(&subject);
                 }
-                self.open_reply_inbox(subject, self.nats().new_inbox(), encoded.outbound(), || {
+                self.open_reply_inbox(subject, self.nats().new_inbox(), outbound, || {
                     setup.remaining(&service, method)
                 })
                 .await

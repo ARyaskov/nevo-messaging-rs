@@ -27,7 +27,9 @@ mod time;
 pub mod transport;
 pub mod wire;
 
-pub use client::{CallOptions, Client, ClientConfig, Message, SubscribeOptions, Subscription};
+pub use client::{
+    CallOptions, CallSafety, Client, ClientConfig, Message, SubscribeOptions, Subscription,
+};
 pub use codec::Codec;
 pub use compression::{Compression, Encoding};
 pub use error::{Error, ErrorCode, ErrorDetails, Result};
@@ -41,7 +43,9 @@ pub use wire::{BigInt, MessageType, Meta, Request, Response};
 
 /// The names most services need.
 pub mod prelude {
-    pub use crate::client::{CallOptions, Client, ClientConfig, Message, SubscribeOptions};
+    pub use crate::client::{
+        CallOptions, CallSafety, Client, ClientConfig, Message, SubscribeOptions,
+    };
     pub use crate::codec::Codec;
     pub use crate::compression::Compression;
     pub use crate::error::{Error, ErrorCode, Result};

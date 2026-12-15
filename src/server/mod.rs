@@ -2,10 +2,11 @@
 //! rate limit → ACL → built-ins → idempotency claim → interceptors → handler,
 //! with dead-letter and metrics bookkeeping.
 
+mod cached;
 pub(crate) mod fingerprint;
 mod suggest;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -148,6 +149,7 @@ where
 
 const PUBLIC_ERROR_DETAIL_KEYS: &[&str] = &[
     "retryable",
+    "idempotencyCommit",
     "retryAfterMs",
     "size",
     "limit",
@@ -176,6 +178,7 @@ pub struct Router {
     replay: ReplayGuard,
     acl: Option<AccessControl>,
     rate_limiter: Option<RateLimiter>,
+    shared_writes: HashSet<String>,
     idempotency_config: IdempotencyConfig,
     idempotency_store: Option<Arc<dyn IdempotencyStore>>,
     idempotency: TwoTierIdempotency,
@@ -219,6 +222,7 @@ impl Router {
             acl: None,
             rate_limiter: None,
             idempotency: TwoTierIdempotency::new(&idempotency_config, None),
+            shared_writes: HashSet::new(),
             idempotency_config,
             idempotency_store: None,
             dlq: DlqRouter::disabled(),
@@ -301,6 +305,14 @@ impl Router {
         self.idempotency_config = config;
         self.idempotency =
             TwoTierIdempotency::new(&self.idempotency_config, self.idempotency_store.clone());
+        self
+    }
+
+    /// Require a shared store and an explicit wire key for every version of a write.
+    /// Such methods cannot be invoked through scatter/gather.
+    pub fn require_shared_idempotency(mut self, method: &str) -> Self {
+        self.shared_writes
+            .insert(Method::parse(method).name.to_owned());
         self
     }
 
@@ -405,6 +417,15 @@ impl Router {
 
     /// Processes one inbound envelope and returns the encoded response.
     pub async fn handle(&self, inbound: Inbound) -> Outbound {
+        self.handle_delivery(inbound, false).await
+    }
+
+    /// Each scatter responder owns a separate result for the same request.
+    pub async fn handle_scatter(&self, inbound: Inbound) -> Outbound {
+        self.handle_delivery(inbound, true).await
+    }
+
+    async fn handle_delivery(&self, inbound: Inbound, scatter: bool) -> Outbound {
         let started = Instant::now();
         let (codec, bytes) = match self.prepare(&inbound) {
             Ok((codec, raw, head)) => {
@@ -414,7 +435,8 @@ impl Router {
                 ))
                 .with_parent(head.uuid.clone())
                 .with_trace(meta.and_then(|m| m.trace.clone()));
-                let bytes = context::scope(chain, self.dispatch(codec, raw, head, started)).await;
+                let bytes =
+                    context::scope(chain, self.dispatch(codec, raw, head, started, scatter)).await;
                 (codec, bytes)
             }
             Err((codec, err)) => {
@@ -458,7 +480,6 @@ impl Router {
     }
 
     fn finish(&self, codec: Codec, bytes: Bytes) -> Outbound {
-        // A cached reply can use the codec of the first successful call.
         let content_type = Codec::detect(&bytes).unwrap_or(codec).content_type();
         match compress(bytes, &self.compression) {
             Ok((payload, encoding)) => Outbound::new(payload)
@@ -571,6 +592,7 @@ impl Router {
         raw: Bytes,
         head: RequestHead,
         started: Instant,
+        scatter: bool,
     ) -> Bytes {
         let RequestHead { uuid, method, meta } = head;
         let meta = meta.unwrap_or_default();
@@ -630,6 +652,22 @@ impl Router {
         }
 
         let supplied_key = meta.idempotency_key.as_deref().filter(|k| !k.is_empty());
+        if self.shared_writes.contains(&name) {
+            if scatter || supplied_key.is_none() {
+                return fail(&Error::bad_request(
+                    "This write requires a keyed, single-responder request",
+                ));
+            }
+            if self.idempotency_store.is_none() {
+                return fail(
+                    &Error::new(
+                        ErrorCode::ServiceUnavailable,
+                        "This write requires shared idempotency storage",
+                    )
+                    .with_retryable(false),
+                );
+            }
+        }
         let idem_key = if self.idempotency.is_enabled() {
             server_key(
                 caller.as_deref(),
@@ -638,6 +676,17 @@ impl Router {
                 supplied_key,
                 &uuid,
             )
+            .map(|key| {
+                if scatter {
+                    format!(
+                        "scatter:{}:{}|{key}",
+                        self.instance_id.len(),
+                        self.instance_id
+                    )
+                } else {
+                    key
+                }
+            })
         } else {
             None
         };
@@ -653,8 +702,13 @@ impl Router {
                 .await
             {
                 Ok(Begin::Hit(entry)) => {
-                    self.record_outcome(Some(&method), None, started);
-                    return entry.payload;
+                    return match cached::reply(entry, codec, &uuid, &method, &meta) {
+                        Ok(bytes) => {
+                            self.record_outcome(Some(&method), None, started);
+                            bytes
+                        }
+                        Err(err) => fail(&err),
+                    };
                 }
                 Ok(Begin::Conflict) => {
                     return fail(&Error::new(
@@ -712,8 +766,25 @@ impl Router {
             .instrument(span)
             .await;
 
+        // Report the final operation outcome to interceptors, including a failed
+        // store write. A completed handler must never release a failed commit.
+        let commit_error = if let Ok(bytes) = &outcome
+            && let Some(owned) = lease.take()
+        {
+            owned
+                .commit(IdempotencyEntry {
+                    codec,
+                    payload: bytes.clone(),
+                    fingerprint,
+                })
+                .await
+                .err()
+                .map(|failure| failure.into_error())
+        } else {
+            None
+        };
         let report = Outcome {
-            error: outcome.as_ref().err(),
+            error: commit_error.as_ref().or_else(|| outcome.as_ref().err()),
             duration: started.elapsed(),
         };
         for interceptor in &self.interceptors {
@@ -722,14 +793,8 @@ impl Router {
 
         match outcome {
             Ok(bytes) => {
-                if let Some(lease) = lease {
-                    lease
-                        .commit(IdempotencyEntry {
-                            codec,
-                            payload: bytes.clone(),
-                            fingerprint,
-                        })
-                        .await;
+                if let Some(err) = commit_error {
+                    return fail(&err);
                 }
                 self.record_outcome(Some(&method), None, started);
                 bytes

@@ -19,6 +19,8 @@ pub use escape::{
 pub(crate) use escape::{Escaping, Unescaping};
 pub use method::{DEFAULT_VERSION, Method};
 
+pub(crate) const RAW_RESULT: &str = "__nevo_cached_result";
+
 pub const PROTOCOL_VERSION: &str = "1";
 pub const EVENTS_SUFFIX: &str = "-events";
 pub const SUBSCRIPTION_SUFFIX: &str = "-events.sub";

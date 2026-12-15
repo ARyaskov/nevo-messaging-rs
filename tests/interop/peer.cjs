@@ -5,7 +5,9 @@
 "use strict"
 
 require("reflect-metadata")
-const nevo = require("@riaskov/nevo-messaging")
+const peerPackage = process.env.NEVO_INTEROP_TS_PACKAGE || "@riaskov/nevo-messaging"
+const nevo = require(peerPackage)
+const peerVersion = require(peerPackage + "/package.json").version
 const { connect } = require("@nats-io/transport-node")
 const { headers: createHeaders } = require("@nats-io/nats-core")
 
@@ -116,7 +118,7 @@ async function serveTypescriptRouter(nc) {
 }
 
 async function callRust(client) {
-  const user = await client.query(rustService, "user.getById", { id: 9007199254740993n })
+  const user = await client.query(rustService, "user.getById", { id: 9007199254740993n }, { idempotencyKey: "typed-replay" })
   emit({
     kind: "query",
     id: user.id,
@@ -186,12 +188,14 @@ async function main() {
   const broadcastSub = await client.subscribe("__broadcast", "system.status", {}, async (data) => {
     emit({ kind: "broadcast", data })
   })
-  emit({ kind: "ready", splitSubjects })
+  emit({ kind: "ready", splitSubjects, peerVersion, peerPath: require.resolve(peerPackage) })
 
   await callRust(client)
   const fromJson = await jsonClient.query(rustService, "user.getById", { id: 7n })
   emit({ kind: "json-query", id: fromJson.id, idType: typeof fromJson.id })
   if (splitSubjects) {
+    const replay = await jsonClient.query(rustService, "user.getById", { id: 9007199254740993n }, { idempotencyKey: "typed-replay" })
+    emit({ kind: "typed-replay", uid: replay.uid, big: replay.big, bigType: typeof replay.big, tricky: replay.tags[0] })
     const echoed = await jsonClient.query(
       rustService,
       "user.echo",

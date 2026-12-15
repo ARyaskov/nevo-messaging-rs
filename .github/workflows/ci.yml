@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
   # Weekly run surfaces newly published RustSec/GitHub advisories even without pushes.
   schedule:
     - cron: "23 4 * * 1"
@@ -34,11 +35,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Lint GitHub Actions workflows
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          shellcheck_archive="shellcheck-v0.12.0.linux.x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$shellcheck_archive" "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/$shellcheck_archive"
+          echo "11b3672390576d2dc9d7172d52d51a90f917100b07e0f840a1a96bcc6bc9294e  $RUNNER_TEMP/$shellcheck_archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$shellcheck_archive" -C "$RUNNER_TEMP" --strip-components=1 shellcheck-v0.12.0/shellcheck
+          export PATH="$RUNNER_TEMP:$PATH"
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$archive"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+          shellcheck .github/scripts/*.sh
+      - name: Test release and RustSec checks
+        run: python3 -B -m unittest discover -s .github/scripts -v
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --all-features
       - run: cargo clippy --locked --all-targets --no-default-features
@@ -47,6 +66,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   test:
+    needs: check
     name: Tests (${{ matrix.toolchain }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -58,22 +78,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Not a service container: those cannot pass arguments to the image, and
-      # JetStream needs `-js`. Fails the job if the broker does not come up.
       - name: Start NATS with JetStream
-        run: |
-          docker run -d --name nats -p 4222:4222 -p 8222:8222 nats:2 -js -m 8222
-          for _ in $(seq 1 30); do
-            curl -fsS "http://127.0.0.1:8222/healthz?js-enabled-only=true" && exit 0
-            sleep 1
-          done
-          docker logs nats
-          exit 1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        run: bash .github/scripts/start-nats.sh
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Install the published TypeScript peer
@@ -84,9 +95,30 @@ jobs:
           NEVO_INTEROP_CURRENT_TS: "1"
           NEVO_INTEROP_EXPECT_SPLIT: "1"
           NEVO_TEST_NATS_URL: nats://127.0.0.1:4222
-      - run: cargo test --locked --no-default-features --lib
+      # README doctests require NATS and run in the all-features step above.
+      - run: cargo test --locked --no-default-features --lib --tests
+
+  native:
+    name: Default features (${{ matrix.os }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked --lib
 
   current-typescript-interop:
+    needs: check
     name: Current TypeScript interop
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -100,13 +132,13 @@ jobs:
           ref: ${{ inputs.typescript_ref }}
           path: ts-peer
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: ts-peer/package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Build and pack the checked-out TypeScript peer
@@ -122,14 +154,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund ./riaskov-nevo-messaging-*.tgz
       - name: Start NATS with JetStream
-        run: |
-          docker run -d --name nats -p 4222:4222 -p 8222:8222 nats:2 -js -m 8222
-          for _ in $(seq 1 30); do
-            curl -fsS "http://127.0.0.1:8222/healthz?js-enabled-only=true" && exit 0
-            sleep 1
-          done
-          docker logs nats
-          exit 1
+        run: bash .github/scripts/start-nats.sh
       - run: cargo test --locked --all-features --test interop
         env:
           NEVO_INTEROP_CURRENT_TS: "1"
@@ -178,30 +203,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-audit@0.22.2,cargo-deny@0.20.2
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
 
-      # Vulnerable, unmaintained and yanked crates in the committed lockfile all fail.
+      - name: Fetch the current RustSec database
+        run: |
+          git clone --depth 1 https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/rustsec"
+          git -C "$RUNNER_TEMP/rustsec" rev-parse HEAD
+      - name: Evaluate the RustSec policy for Cargo.lock
+        id: locked
+        run: python3 .github/scripts/rustsec.py
       - name: cargo audit (Cargo.lock)
-        run: cargo audit --deny warnings
+        run: cargo audit --deny warnings --db "$RUNNER_TEMP/rustsec" --no-fetch ${{ steps.locked.outputs.audit_args }}
 
       # Advisories plus licence, duplicate/wildcard and registry policy from deny.toml.
       - name: cargo deny
-        run: cargo deny check advisories bans licenses sources
+        if: "!cancelled() && steps.locked.outcome == 'success'"
+        run: cargo deny --locked --config "$RUNNER_TEMP/ci-deny.toml" check advisories bans licenses sources
 
-      # Downstream users resolve fresh versions, so the scheduled run also audits
-      # the newest semver-compatible graph.
-      - name: cargo audit (fresh resolution)
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      # Audit the graph downstream users resolve on scheduled, manual and release runs.
+      - name: Resolve current dependencies and re-evaluate the RustSec policy
+        id: fresh
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
           cargo update
-          cargo audit --deny warnings
+          python3 .github/scripts/rustsec.py
+      - name: cargo audit (fresh resolution)
+        if: steps.fresh.outcome == 'success'
+        run: cargo audit --deny warnings --db "$RUNNER_TEMP/rustsec" --no-fetch ${{ steps.fresh.outputs.audit_args }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: npm audit (interop harness)

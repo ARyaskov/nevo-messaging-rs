@@ -326,3 +326,55 @@ async fn commit_failure_wakes_followers_without_starting_a_new_claim() {
     );
     assert_eq!(error.details()["idempotencyCommit"], "unknown");
 }
+
+#[tokio::test]
+async fn shared_keys_isolate_target_services_and_skip_unkeyed_requests() {
+    let store = Arc::new(Shared::default());
+    let make = |service: &str| {
+        Router::new(service).idempotency_store(store.clone()).route(
+            "save",
+            |ctx: Context, _: u32| async move { Ok(ctx.service) },
+        )
+    };
+    let orders = make("orders");
+    let billing = make("billing");
+    let first = call(&orders, Codec::Json, "one", 7).await;
+    let second = call(&billing, Codec::Json, "two", 7).await;
+    assert_eq!(first.params.result, "orders");
+    assert_eq!(second.params.result, "billing");
+    for key in [None, Some(String::new())] {
+        let mut meta = Meta::new();
+        meta.idempotency_key = key;
+        let request = Request::new("operation", "save@v1", 8).with_meta(meta);
+        let response = orders
+            .handle(Inbound::new(
+                "orders-events",
+                Codec::Json.encode(&request).unwrap(),
+            ))
+            .await;
+        let reply: Response<Value> = Codec::Json.decode(&response.payload).unwrap();
+        assert_eq!(reply.params.result, "orders");
+    }
+    let entries = store.entries.lock().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.contains_key("v2|0:|6:orders|0:|7:save@v1|operation"));
+    assert!(entries.contains_key("v2|0:|7:billing|0:|7:save@v1|operation"));
+}
+
+#[tokio::test]
+async fn shared_writes_take_precedence_over_per_signal_opt_out() {
+    let store = Arc::new(Shared::default());
+    let router = Router::new("orders")
+        .idempotency_store(store.clone())
+        .require_shared_idempotency("save")
+        .route_with(
+            "save",
+            nevo_messaging::RouteOptions::new().idempotency(false),
+            |ctx: Context, _: u32| async move { Ok(ctx.uuid) },
+        );
+    let first = call(&router, Codec::Json, "first", 7).await;
+    let replay = call(&router, Codec::Json, "second", 7).await;
+    assert_eq!(first.params.result, "first");
+    assert_eq!(replay.params.result, "first");
+    assert_eq!(store.entries.lock().unwrap().len(), 1);
+}

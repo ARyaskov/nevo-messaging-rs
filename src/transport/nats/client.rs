@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 
 use super::{Nats, NatsAuth, NatsConfig, from_message, subject, to_header_map};
 use crate::client::{
-    CallDeadline, CallOptions, Client, ClientConfig, Core, Subscription, Unpacker,
+    CallDeadline, CallOptions, Client, ClientConfig, Core, IdempotencyMode, Subscription, Unpacker,
 };
 use crate::codec::Codec;
 use crate::compression::Compression;
@@ -150,6 +150,11 @@ impl NatsClientBuilder {
 
     pub fn circuit_breaker(mut self, config: CircuitBreakerConfig) -> Self {
         self.client = self.client.circuit_breaker(config);
+        self
+    }
+
+    pub fn idempotency_mode(mut self, mode: IdempotencyMode) -> Self {
+        self.client = self.client.idempotency_mode(mode);
         self
     }
 

@@ -1,5 +1,5 @@
 //! Wire-compatibility test against the original TypeScript implementation.
-//! Needs `NEVO_TEST_NATS_URL`, Node.js and `npm install` inside `tests/interop`.
+//! Needs `NEVO_TEST_NATS_URL`, Node.js 24+ and `npm ci` inside `tests/interop`.
 
 #![cfg(feature = "nats")]
 
@@ -11,8 +11,11 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use nevo_messaging::client::SubscribeOptions;
+use nevo_messaging::contract::ServiceContract;
+use nevo_messaging::idempotency::server_key_for_service;
 use nevo_messaging::resilience::RetryPolicy;
 use nevo_messaging::wire::BigInt;
+use nevo_messaging::{CallOptions, IdempotencyMode, RouteOptions};
 use nevo_messaging::{Context, Error, ErrorCode, NatsClient, NatsServer, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,7 +37,7 @@ fn prerequisites() -> Option<String> {
         .filter(|u| !u.is_empty())?;
     if !interop_dir().join("node_modules").exists() {
         eprintln!(
-            "tests/interop/node_modules is missing; run `npm install` there to enable the interop test"
+            "tests/interop/node_modules is missing; run `npm ci` there to enable the interop test"
         );
         return None;
     }
@@ -97,7 +100,11 @@ impl Peer {
         if let Some(mut stdin) = self.child.stdin.take() {
             let _ = stdin.shutdown().await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await;
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("TypeScript peer did not drain")
+            .unwrap();
+        assert!(status.success(), "TypeScript peer exited with {status}");
     }
 }
 
@@ -136,7 +143,20 @@ struct User {
 }
 
 fn rust_router(service: &str, audits: Arc<AtomicU32>) -> Router {
+    let ticks = Arc::new(AtomicU32::new(0));
     Router::new(service)
+        .route("user.tick", |_: Context, _: Value| async { Ok(0) })
+        .route_with(
+            "user.tick@v2",
+            RouteOptions::new()
+                .params_schema(json!({"type": "object"}))
+                .result_schema(json!({"type": "integer"}))
+                .idempotency(false),
+            move |_: Context, _: Value| {
+                let tick = ticks.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { Ok(tick) }
+            },
+        )
         .route("user.getById", |_ctx: Context, p: GetById| async move {
             Ok(RsUser {
                 id: p.id,
@@ -185,6 +205,11 @@ fn rust_router(service: &str, audits: Arc<AtomicU32>) -> Router {
 #[tokio::test]
 async fn typescript_and_rust_peers_interoperate() {
     let Some(url) = prerequisites() else {
+        assert_ne!(
+            std::env::var("NEVO_INTEROP_CURRENT_TS").as_deref(),
+            Ok("1"),
+            "required TypeScript interop needs NEVO_TEST_NATS_URL and npm ci in tests/interop"
+        );
         eprintln!("skipping interop test");
         return;
     };
@@ -218,6 +243,11 @@ async fn typescript_and_rust_peers_interoperate() {
         "TypeScript peer {} loaded from {}",
         ready["peerVersion"], ready["peerPath"]
     );
+    let has_descriptors = ready["hasDescriptors"] == true;
+    if ready["peerVersion"] == "2.8.0" {
+        assert!(has_descriptors, "missing TypeScript 2.8 contract API");
+        assert_eq!(ready["splitSubjects"], true);
+    }
     let split_subjects = ready["splitSubjects"] == true;
     if std::env::var("NEVO_INTEROP_EXPECT_SPLIT").as_deref() == Ok("1") {
         assert!(
@@ -292,6 +322,22 @@ async fn typescript_and_rust_peers_interoperate() {
             .await
             .unwrap();
         assert_eq!(replies, vec![json!({"scatter": true})]);
+    }
+    if has_descriptors {
+        let modes = peer.expect("modes").await;
+        assert_eq!(modes.get("explicit"), Some(&Value::Null));
+        assert_eq!(modes.get("off"), Some(&Value::Null));
+        assert!(uuid::Uuid::parse_str(modes["auto"].as_str().unwrap()).is_ok());
+        assert_eq!(modes["first"], 1);
+        assert_eq!(modes["second"], 2);
+        let scoped = server_key_for_service(
+            Some("caller"),
+            &rust_service,
+            Some("t\u{1f680}"),
+            "save@v1",
+            Some("a|b"),
+        );
+        assert_eq!(modes["scopedKey"].as_str(), scoped.as_deref());
     }
     peer.expect("done").await;
 
@@ -380,11 +426,47 @@ async fn typescript_and_rust_peers_interoperate() {
         .unwrap();
     assert_eq!(large.len(), 30000);
 
-    let contract: Value = client
+    let reflected: ServiceContract = client
         .query(&ts_service, "nevo.contract", &json!({}))
         .await
         .unwrap();
-    assert_eq!(contract["serviceName"], ts_service);
+    assert_eq!(reflected.service_name, ts_service);
+    assert_eq!(reflected.protocol, "1");
+    assert!(reflected.has_method("user.getById", "v2"));
+    if has_descriptors {
+        let tick = reflected
+            .methods
+            .iter()
+            .find(|m| m.signal_name == "user.tick" && m.version == "v2")
+            .unwrap();
+        assert_eq!(
+            tick.params_schema,
+            Some(json!({"kind":"json-schema", "shape":{"type":"object"}}))
+        );
+        assert_eq!(
+            tick.result_schema,
+            Some(json!({"kind":"json-schema", "shape":{"type":"integer"}}))
+        );
+        assert_eq!(contract["tick"], serde_json::to_value(tick).unwrap());
+
+        let options = CallOptions::new().idempotency_key("counter");
+        for (mode, expected) in [
+            (IdempotencyMode::Explicit, 1),
+            (IdempotencyMode::Off, 2),
+            (IdempotencyMode::Explicit, 1),
+        ] {
+            let value: u32 = client
+                .query_with(
+                    &ts_service,
+                    "user.tick",
+                    &json!({}),
+                    options.clone().idempotency_mode(mode),
+                )
+                .await
+                .unwrap();
+            assert_eq!(value, expected);
+        }
+    }
 
     peer.finish().await;
     client.close(Duration::from_secs(1)).await.unwrap();

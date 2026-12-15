@@ -24,7 +24,7 @@ touching them.
   decompression bombs rejected, 4 MiB payload cap.
 - Chain-id propagation through Tokio task-locals, optional W3C `traceparent`, heartbeat
   discovery, JetStream helpers with real acks, `tracing` events and optional `metrics`.
-- Verified against the original package: `tests/interop.rs` drives the real
+- Verified against TypeScript 2.8.0: `tests/interop.rs` drives the real
   `@riaskov/nevo-messaging` client and router through Node.js in both directions.
 
 ## Requirements
@@ -169,7 +169,7 @@ headers, tenant, timeout, hedge, retry override).
 ```bash
 cargo test                                                   # unit tests, no broker needed
 NEVO_TEST_NATS_URL=nats://127.0.0.1:4222 cargo test          # plus end-to-end tests
-(cd tests/interop && npm install)                            # once, for the TypeScript peer
+(cd tests/interop && npm ci)                                 # Node.js 24+, TypeScript peer 2.8.0
 NEVO_TEST_NATS_URL=nats://127.0.0.1:4222 cargo test --test interop
 ```
 

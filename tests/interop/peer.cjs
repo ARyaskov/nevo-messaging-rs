@@ -14,7 +14,8 @@ const { headers: createHeaders } = require("@nats-io/nats-core")
 const servers = (process.env.NEVO_TEST_NATS_URL || "nats://127.0.0.1:4222").split(",")
 const rustService = process.env.NEVO_INTEROP_RUST_SERVICE || "rs-user"
 const tsService = process.env.NEVO_INTEROP_TS_SERVICE || "ts-user"
-const currentTs = process.env.NEVO_INTEROP_CURRENT_TS === "1"
+const currentTs = process.env.NEVO_INTEROP_CURRENT_TS === "1" || typeof nevo.NATS_SCATTER_SUFFIX === "string"
+const hasDescriptors = typeof nevo.describeMethod === "function"
 const splitSubjects = currentTs && typeof nevo.NATS_SCATTER_SUFFIX === "string"
 const bindRouter = nevo.bindNevoRouter ?? nevo.bindSignalRouterForTesting
 
@@ -24,6 +25,11 @@ function emit(obj) {
 }
 
 class UserService {
+  async tick() {
+    this.ticks = (this.ticks ?? 0) + 1
+    return this.ticks
+  }
+
   async getById(id) {
     return {
       id,
@@ -66,6 +72,14 @@ nevo.addSignalMetadata(UserController, "user.getById", "getByIdV2", (d) => [d.id
 nevo.addSignalMetadata(UserController, "user.echo", "echo", (d) => [d])
 nevo.addSignalMetadata(UserController, "user.fail", "fail")
 nevo.addSignalMetadata(UserController, "user.large", "large", (d) => [d])
+
+nevo.addSignalMetadata(UserController, "user.tick", "tick")
+nevo.addSignalMetadata(UserController, "user.tick", "tick", undefined, undefined, {
+  version: "v2",
+  idempotency: false,
+  schema: { toJSON: () => ({ type: "object" }) },
+  resultSchema: { toJSON: () => ({ type: "integer" }) }
+})
 
 async function serveTypescriptRouter(nc) {
   if (typeof bindRouter !== "function") {
@@ -158,7 +172,8 @@ async function callRust(client) {
   await client.broadcast("system.status", { ok: true })
 
   const contract = await client.query(rustService, "nevo.contract", {})
-  emit({ kind: "contract", protocol: contract.protocol, methods: contract.methods.map((m) => `${m.signalName}@${m.version}`) })
+  const tick = contract.methods.find((m) => m.signalName === "user.tick" && m.version === "v2")
+  emit({ kind: "contract", protocol: contract.protocol, methods: contract.methods.map((m) => `${m.signalName}@${m.version}`), tick })
 
   const big = await client.query(rustService, "user.large", { size: 40000 })
   emit({ kind: "large", length: big.length })
@@ -188,7 +203,7 @@ async function main() {
   const broadcastSub = await client.subscribe("__broadcast", "system.status", {}, async (data) => {
     emit({ kind: "broadcast", data })
   })
-  emit({ kind: "ready", splitSubjects, peerVersion, peerPath: require.resolve(peerPackage) })
+  emit({ kind: "ready", splitSubjects, peerVersion, hasDescriptors, peerPath: require.resolve(peerPackage) })
 
   await callRust(client)
   const fromJson = await jsonClient.query(rustService, "user.getById", { id: 7n })
@@ -205,6 +220,19 @@ async function main() {
     emit({ kind: "cross-codec-hit", header: echoed.header })
     const answers = await client.requestMany(rustService, "user.echo", {}, { maxMessages: 1 })
     emit({ kind: "scatter", count: answers.length })
+  }
+  if (hasDescriptors) {
+    const limits = { deadlineMs: 5000, attemptTimeoutMs: 3000 }
+    const explicit = await client.query(rustService, "user.echo", {}, { ...limits, idempotencyMode: "explicit" })
+    const off = await client.query(rustService, "user.echo", {}, { ...limits, idempotencyMode: "off", idempotencyKey: "ignored" })
+    const auto = await client.query(rustService, "user.echo", {}, limits)
+    const opts = { ...limits, version: "v2", idempotencyKey: "tick" }
+    const first = await client.query(rustService, "user.tick", {}, opts)
+    const second = await jsonClient.query(rustService, "user.tick", {}, opts)
+    const scopedKey = nevo.serverIdempotencyKey({
+      callerService: "caller", targetService: rustService, tenantId: "t\u{1f680}", method: "save@v1", suppliedKey: "a|b"
+    })
+    emit({ kind: "modes", explicit: explicit.idempotencyKey, off: off.idempotencyKey, auto: auto.idempotencyKey, first, second, scopedKey })
   }
   emit({ kind: "done" })
 

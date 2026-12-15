@@ -111,7 +111,29 @@ pub fn client_key(
     )
 }
 
-/// Scoped by caller, tenant and method so one key can never surface another method's response.
+/// TypeScript 2.8 server key for a caller-supplied operation key.
+/// JavaScript string lengths count UTF-16 code units, including in tenant IDs.
+pub fn server_key_for_service(
+    caller: Option<&str>,
+    target: &str,
+    tenant: Option<&str>,
+    method: &str,
+    supplied_key: Option<&str>,
+) -> Option<String> {
+    let key = supplied_key.filter(|k| !k.is_empty())?;
+    let caller = caller.unwrap_or("");
+    let tenant = tenant.unwrap_or("");
+    Some(format!(
+        "v2|{}:{caller}|{}:{target}|{}:{tenant}|{}:{method}|{key}",
+        caller.encode_utf16().count(),
+        target.encode_utf16().count(),
+        tenant.encode_utf16().count(),
+        method.encode_utf16().count(),
+    ))
+}
+
+/// Legacy unscoped key for existing store integrations. New routers use
+/// [`server_key_for_service`] and never fall back to the envelope UUID.
 pub fn server_key(
     caller: Option<&str>,
     tenant: Option<&str>,

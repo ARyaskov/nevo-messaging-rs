@@ -28,12 +28,13 @@ pub mod transport;
 pub mod wire;
 
 pub use client::{
-    CallOptions, CallSafety, Client, ClientConfig, Message, SubscribeOptions, Subscription,
+    CallOptions, CallSafety, Client, ClientConfig, IdempotencyMode, Message, SubscribeOptions,
+    Subscription,
 };
 pub use codec::Codec;
 pub use compression::{Compression, Encoding};
 pub use error::{Error, ErrorCode, ErrorDetails, Result};
-pub use server::{Context, Handler, Interceptor, Outcome, Router};
+pub use server::{Context, Handler, Interceptor, Outcome, RouteOptions, Router};
 #[cfg(feature = "nats")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nats")))]
 pub use transport::nats::{
@@ -44,7 +45,7 @@ pub use wire::{BigInt, MessageType, Meta, Request, Response};
 /// The names most services need.
 pub mod prelude {
     pub use crate::client::{
-        CallOptions, CallSafety, Client, ClientConfig, Message, SubscribeOptions,
+        CallOptions, CallSafety, Client, ClientConfig, IdempotencyMode, Message, SubscribeOptions,
     };
     pub use crate::codec::Codec;
     pub use crate::compression::Compression;
@@ -52,7 +53,7 @@ pub mod prelude {
     pub use crate::filter::SubscriptionFilter;
     pub use crate::health::{CheckResult, HealthKind, HealthRegistry};
     pub use crate::resilience::{CircuitBreakerConfig, HedgePolicy, RetryPolicy};
-    pub use crate::server::{Context, Interceptor, Router};
+    pub use crate::server::{Context, Interceptor, RouteOptions, Router};
     #[cfg(feature = "nats")]
     pub use crate::transport::nats::{NatsClient, NatsConfig, NatsServer};
     pub use crate::wire::{BigInt, Meta};

@@ -29,7 +29,8 @@ use crate::dlq::{DlqEntry, DlqRouter};
 use crate::error::{Error, ErrorCode, ErrorDetails, Result};
 use crate::health::{HEALTH_METHOD, HealthRegistry, LIVENESS_METHOD, READINESS_METHOD};
 use crate::idempotency::{
-    Begin, IdempotencyConfig, IdempotencyEntry, IdempotencyStore, TwoTierIdempotency, server_key,
+    Begin, IdempotencyConfig, IdempotencyEntry, IdempotencyStore, TwoTierIdempotency,
+    server_key_for_service,
 };
 use crate::metrics;
 use crate::rate_limit::{RateLimitConfig, RateLimitContext, RateLimiter};
@@ -120,8 +121,41 @@ pub trait Interceptor: Send + Sync + 'static {
 type ErasedHandler =
     Arc<dyn Fn(Codec, Bytes, Context) -> BoxFuture<'static, Result<Bytes>> + Send + Sync>;
 
+/// Per-version signal settings. Schemas are reflection metadata only.
+/// The handler's Rust types still determine deserialization and serialization.
+#[derive(Debug, Default, Clone)]
+pub struct RouteOptions {
+    params_schema: Option<serde_json::Value>,
+    result_schema: Option<serde_json::Value>,
+    skip_idempotency: bool,
+}
+
+impl RouteOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Advertise a JSON Schema in the TypeScript contract descriptor format.
+    pub fn params_schema(mut self, shape: serde_json::Value) -> Self {
+        self.params_schema = Some(serde_json::json!({"kind": "json-schema", "shape": shape}));
+        self
+    }
+
+    pub fn result_schema(mut self, shape: serde_json::Value) -> Self {
+        self.result_schema = Some(serde_json::json!({"kind": "json-schema", "shape": shape}));
+        self
+    }
+
+    /// Skip deduplication for this version unless shared idempotency is required.
+    pub fn idempotency(mut self, enabled: bool) -> Self {
+        self.skip_idempotency = !enabled;
+        self
+    }
+}
+
 struct Route {
     version: String,
+    options: RouteOptions,
     handler: ErasedHandler,
 }
 
@@ -239,7 +273,17 @@ impl Router {
     }
 
     /// Registers a handler for `signal`, optionally versioned as `name@vN`.
-    pub fn route<P, R, H>(mut self, signal: &str, handler: H) -> Self
+    pub fn route<P, R, H>(self, signal: &str, handler: H) -> Self
+    where
+        P: DeserializeOwned + Send + 'static,
+        R: Serialize + Send + 'static,
+        H: Handler<P, R>,
+    {
+        self.route_with(signal, RouteOptions::default(), handler)
+    }
+
+    /// Register a signal with version-specific contract and deduplication settings.
+    pub fn route_with<P, R, H>(mut self, signal: &str, options: RouteOptions, handler: H) -> Self
     where
         P: DeserializeOwned + Send + 'static,
         R: Serialize + Send + 'static,
@@ -256,6 +300,7 @@ impl Router {
         routes.retain(|r| r.version != version);
         routes.push(Route {
             version,
+            options,
             handler: erase(handler),
         });
         if !name.starts_with("nevo.") && !self.signal_names.contains(&name) {
@@ -394,8 +439,8 @@ impl Router {
                 routes.iter().map(|r| ContractMethod {
                     signal_name: name.clone(),
                     version: r.version.clone(),
-                    params_schema: None,
-                    result_schema: None,
+                    params_schema: r.options.params_schema.clone(),
+                    result_schema: r.options.result_schema.clone(),
                 })
             })
             .collect();
@@ -652,7 +697,12 @@ impl Router {
         }
 
         let supplied_key = meta.idempotency_key.as_deref().filter(|k| !k.is_empty());
-        if self.shared_writes.contains(&name) {
+        let route = match self.resolve_route(&parsed) {
+            Ok(route) => route,
+            Err(err) => return fail(&err),
+        };
+        let shared_write = self.shared_writes.contains(&name);
+        if shared_write {
             if scatter || supplied_key.is_none() {
                 return fail(&Error::bad_request(
                     "This write requires a keyed, single-responder request",
@@ -668,32 +718,32 @@ impl Router {
                 );
             }
         }
-        let idem_key = if self.idempotency.is_enabled() {
-            server_key(
-                caller.as_deref(),
-                meta.tenant_id.as_deref(),
-                &method,
-                supplied_key,
-                &uuid,
-            )
-            .map(|key| {
-                if scatter {
-                    format!(
-                        "scatter:{}:{}|{key}",
-                        self.instance_id.len(),
-                        self.instance_id
-                    )
-                } else {
-                    key
-                }
-            })
-        } else {
-            None
-        };
-        let fingerprint = match (&idem_key, supplied_key) {
-            (Some(_), Some(_)) => fingerprint::of_params(codec, &raw),
-            _ => None,
-        };
+        let idem_key =
+            if self.idempotency.is_enabled() && (shared_write || !route.options.skip_idempotency) {
+                server_key_for_service(
+                    caller.as_deref(),
+                    &self.service,
+                    meta.tenant_id.as_deref(),
+                    &method,
+                    supplied_key,
+                )
+                .map(|key| {
+                    if scatter {
+                        format!(
+                            "scatter:{}:{}|{key}",
+                            self.instance_id.len(),
+                            self.instance_id
+                        )
+                    } else {
+                        key
+                    }
+                })
+            } else {
+                None
+            };
+        let fingerprint = idem_key
+            .as_ref()
+            .and_then(|_| fingerprint::of_params(codec, &raw));
         let mut lease = None;
         if let Some(key) = &idem_key {
             match self
@@ -734,16 +784,6 @@ impl Router {
             caller,
             chain_id: context::current_chain_id().unwrap_or_default(),
             received_at: started,
-        };
-
-        let route = match self.resolve_route(&parsed) {
-            Ok(route) => route,
-            Err(err) => {
-                if let Some(lease) = lease {
-                    lease.release().await;
-                }
-                return fail(&err);
-            }
         };
 
         for interceptor in &self.interceptors {

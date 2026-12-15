@@ -82,6 +82,12 @@ impl Transport for TestTransport {
     }
 
     fn send<'a>(&'a self, _: &'a str, _: Outbound) -> BoxFuture<'a, Result<()>> {
+        if matches!(self.reply, Reply::Unavailable) {
+            return Box::pin(async {
+                self.sends.fetch_add(1, Ordering::Relaxed);
+                Err(Error::from_code(ErrorCode::ServiceUnavailable))
+            });
+        }
         self.send_pending()
     }
 
@@ -205,7 +211,7 @@ async fn hedges_and_retry_rounds_share_one_physical_call_limit() {
 
 #[tokio::test]
 async fn emit_publish_and_broadcast_bound_transport_waits() {
-    let client = TestTransport::client(Reply::Unavailable);
+    let client = TestTransport::client(Reply::PendingThenSuccess);
     let options = CallOptions::new()
         .retry(RetryPolicy::disabled())
         .timeout(Duration::from_millis(100));
@@ -327,5 +333,66 @@ async fn mutations_do_not_inherit_unsafe_retries_or_hedges() {
                 .as_deref(),
             Some("key")
         );
+    }
+}
+
+#[tokio::test]
+async fn keyless_modes_disable_retries_and_never_satisfy_a_keyed_write() {
+    use nevo_messaging::{CallSafety, IdempotencyMode};
+    for mode in [IdempotencyMode::Off, IdempotencyMode::Explicit] {
+        let client = TestTransport::client(Reply::Unavailable);
+        let mut options = CallOptions::new()
+            .idempotency_mode(mode)
+            .retry(immediate_retry().max_attempts(3))
+            .hedge(HedgePolicy::new(2, Duration::ZERO));
+        if mode == IdempotencyMode::Off {
+            options = options.idempotency_key("ignored");
+        }
+        let err = client
+            .query_with::<_, u32>("service", "read", &(), options.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ServiceUnavailable);
+        let err = client
+            .query_with::<_, u32>(
+                "service",
+                "write",
+                &(),
+                options.safety(CallSafety::IdempotentWrite),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::BadRequest);
+        let attempts = client.transport().attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert!(
+            attempts[0]
+                .request
+                .meta
+                .as_ref()
+                .unwrap()
+                .idempotency_key
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_way_retries_require_an_application_key() {
+    use nevo_messaging::IdempotencyMode;
+    let options = CallOptions::new().retry(immediate_retry().max_attempts(2));
+    let keyed = options.clone().idempotency_key("write");
+    for (call, sends) in [
+        (options, 1),
+        (keyed.clone().idempotency_mode(IdempotencyMode::Off), 1),
+        (keyed.idempotency_mode(IdempotencyMode::Explicit), 2),
+    ] {
+        let client = TestTransport::client(Reply::Unavailable);
+        let error = client
+            .emit_with("service", "event", &(), call)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ServiceUnavailable);
+        assert_eq!(client.transport().sends.load(Ordering::Relaxed), sends);
     }
 }

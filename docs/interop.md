@@ -8,10 +8,10 @@ methods, error propagation, compression in both directions, `emit`, `publish`
 → `subscribe`, `broadcast`, `requestMany`, `nevo.contract`, bigint, `Date`,
 `undefined` and escaped strings.
 
-Rust `nevo-messaging` 0.3.1 targets TypeScript
-`@riaskov/nevo-messaging` 2.7.1. The source interop job installs a tarball
-built from the selected TypeScript revision. A separate test installs the
-published TypeScript 2.7.1 fixture pinned in `tests/interop/package-lock.json`.
+The NATS interoperability target is `@riaskov/nevo-messaging` **2.8.0**.
+Use Node.js 24 or newer and run `npm ci` in `tests/interop` to install the
+published fixture pinned in `package-lock.json`. The source interop job
+separately installs a tarball built from the selected TypeScript revision.
 
 ## Mapping the TypeScript API
 
@@ -19,6 +19,9 @@ published TypeScript 2.7.1 fixture pinned in `tests/interop/package-lock.json`.
 |---|---|
 | `createNevoNatsClient(["user"], { clientIdPrefix, servers, … })` | `NatsClient::builder().servers(…).service_name(…).services(["user"]).connect().await` |
 | `this.query(service, method, params, opts)` | `client.query_with(service, method, &params, CallOptions::new()…).await` |
+| `deadlineMs`, `attemptTimeoutMs` | `CallOptions::timeout`, `CallOptions::attempt_timeout` with `Duration` |
+| `idempotencyMode` | `IdempotencyMode::{Auto, Explicit, Off}` on the client or individual call |
+| `@Signal` with `schema`, `resultSchema`, `idempotency` | `Router::route_with` and `RouteOptions` |
 | `this.emit` / `this.publish` / `this.broadcast` | `client.emit` / `client.publish` / `client.broadcast` |
 | `this.subscribe(service, method, { groupId, filter }, handler)` | `client.subscribe::<T>(service, method, SubscribeOptions::new()…)` returns a `Stream` |
 | `client.requestMany` | `client.request_many` |
@@ -42,14 +45,30 @@ published TypeScript 2.7.1 fixture pinned in `tests/interop/package-lock.json`.
 - **Caller identity.** Without a token verifier, `meta.service` is trusted, as
   in the TypeScript "trusted network" mode. With
   `AccessControl::verifier(...)`, identity comes from the verified token only.
-- **Idempotency.** The server keys entries by caller, tenant, method and
-  `meta.idempotencyKey` (falling back to the envelope uuid). A replay returns
-  the stored response verbatim, including its original uuid. A reused key with
+- **Key modes.** Queries, emits and publishes default to `Auto`, which
+  generates a key per operation. `Explicit` only forwards a supplied key.
+  `Off` suppresses that key and bypasses the client cache. Keyless calls do
+  not retry or hedge. One-way retries and `CallSafety::IdempotentWrite` require
+  an application key. Retries remain opt-in on Rust clients.
+- **Signal settings.** `RouteOptions::idempotency(false)` disables server
+  deduplication for one version. Required shared writes still use the store.
+  `params_schema` and `result_schema` accept JSON Schema values for reflection
+  in `nevo.contract`. The descriptors do not perform runtime validation.
+- **Idempotency.** The server scopes each nonempty `meta.idempotencyKey`
+  by caller, target service, tenant and versioned method. Requests without a
+  key bypass the store. The envelope UUID is still used by the replay guard.
+  A cached result is returned in the current request's codec with its current
+  UUID and metadata. A reused key with
   a different payload answers `IDEMPOTENCY_KEY_CONFLICT`. The client also keeps
   a response cache keyed by service, tenant, versioned method and idempotency
   key, so a tenant or version change is always a miss; its payload fingerprint
   hashes the raw wire params, so a typed `BigInt` and a string carrying the
   same `@@nevo:bigint:` literal never collide.
+- **Upgrading shared stores.** The TypeScript 2.8 `v2|` prefix and UTF-16
+  length fields replace the old unscoped Rust keys. Drain pending writes and
+  let the previous deduplication window expire before switching replicas.
+  Old entries are not read because their target service is unknown. Matching
+  key formats do not imply compatible backing-store records or lease formats.
 - **Queue groups.** Both routers load-balance ordinary requests using the
   request subject as the default queue group. Use the same custom queue group
   on all replicas if you override it. Scatter/gather uses a separate subject.

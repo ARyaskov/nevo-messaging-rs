@@ -49,6 +49,18 @@ pub enum CallSafety {
     IdempotentWrite,
 }
 
+/// TypeScript 2.8 key generation policy for queries and one-way sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IdempotencyMode {
+    /// Generate a stable operation key when none is supplied.
+    #[default]
+    Auto,
+    /// Use only nonempty application keys.
+    Explicit,
+    /// Drop even caller-supplied keys and bypass the response cache.
+    Off,
+}
+
 /// Per-call overrides.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -56,6 +68,7 @@ pub struct CallOptions {
     pub safety: Option<CallSafety>,
     pub version: Option<String>,
     pub idempotency_key: Option<String>,
+    pub idempotency_mode: Option<IdempotencyMode>,
     pub headers: HashMap<String, String>,
     pub tenant_id: Option<String>,
     /// Total time allowed for the operation, including retries and waiting.
@@ -81,6 +94,11 @@ impl CallOptions {
 
     pub fn version(mut self, version: impl Into<String>) -> Self {
         self.version = Some(version.into());
+        self
+    }
+
+    pub fn idempotency_mode(mut self, mode: IdempotencyMode) -> Self {
+        self.idempotency_mode = Some(mode);
         self
     }
 
@@ -150,6 +168,7 @@ pub struct ClientConfig {
     pub method_safety: HashMap<(String, String), CallSafety>,
     pub circuit_breaker: CircuitBreakerConfig,
     pub idempotency: IdempotencyConfig,
+    pub idempotency_mode: IdempotencyMode,
     pub default_version: String,
     pub trace_context: bool,
     pub hedge: Option<HedgePolicy>,
@@ -173,6 +192,7 @@ impl Default for ClientConfig {
             method_safety: HashMap::new(),
             circuit_breaker: CircuitBreakerConfig::default(),
             idempotency: IdempotencyConfig::default(),
+            idempotency_mode: IdempotencyMode::Auto,
             default_version: DEFAULT_VERSION.to_owned(),
             trace_context: false,
             hedge: None,
@@ -240,6 +260,25 @@ impl ClientConfig {
         self
     }
 
+    pub fn idempotency_mode(mut self, mode: IdempotencyMode) -> Self {
+        self.idempotency_mode = mode;
+        self
+    }
+
+    fn supplied_key<'a>(&self, opts: &'a CallOptions) -> Option<&'a str> {
+        opts.idempotency_key.as_deref().filter(|key| {
+            !key.is_empty()
+                && opts.idempotency_mode.unwrap_or(self.idempotency_mode) != IdempotencyMode::Off
+        })
+    }
+
+    fn operation_key(&self, opts: &CallOptions) -> Option<String> {
+        self.supplied_key(opts).map(str::to_owned).or_else(|| {
+            (opts.idempotency_mode.unwrap_or(self.idempotency_mode) == IdempotencyMode::Auto)
+                .then(|| uuid::Uuid::now_v7().to_string())
+        })
+    }
+
     fn policies(
         &self,
         service: &str,
@@ -260,17 +299,20 @@ impl ClientConfig {
                 .copied()
         };
         let safety = opts.safety.or(configured);
+        let keyed = self.supplied_key(opts).is_some();
+        if !keyed && safety == Some(CallSafety::IdempotentWrite) {
+            return Err(Error::bad_request(
+                "An idempotent write requires a stable idempotency key",
+            ));
+        }
+        if !keyed && opts.idempotency_mode.unwrap_or(self.idempotency_mode) != IdempotencyMode::Auto
+        {
+            return Ok((RetryPolicy::disabled(), None));
+        }
         let retry = opts.retry.clone().unwrap_or_else(|| self.retry.clone());
         match safety {
             Some(CallSafety::SingleAttempt) => Ok((RetryPolicy::disabled(), None)),
-            Some(CallSafety::IdempotentWrite) => {
-                if opts.idempotency_key.as_deref().is_none_or(str::is_empty) {
-                    return Err(Error::bad_request(
-                        "An idempotent write requires a stable idempotency key",
-                    ));
-                }
-                Ok((retry, None))
-            }
+            Some(CallSafety::IdempotentWrite) => Ok((retry, None)),
             Some(CallSafety::ReadOnly) | None => Ok((retry, opts.hedge.or(self.hedge))),
         }
     }
@@ -498,7 +540,7 @@ impl Core {
         );
         meta.auth = self.config.auth_token.clone().map(Auth::token);
         meta.codec = Some(self.config.codec.name().to_owned());
-        meta.idempotency_key = opts.idempotency_key.clone();
+        meta.idempotency_key = self.config.supplied_key(opts).map(str::to_owned);
         meta.tenant_id = opts.tenant_id.clone();
         meta.headers = (!opts.headers.is_empty()).then(|| opts.headers.clone());
         meta.nevo_chain_id = Some(context::resolve_outbound(opts.chain_id.as_deref()));
@@ -890,9 +932,9 @@ impl<T: Transport> Client<T> {
                 .as_deref()
                 .unwrap_or(&core.config.default_version),
         );
-        let cache_key = opts
-            .idempotency_key
-            .as_deref()
+        let cache_key = core
+            .config
+            .supplied_key(&opts)
             .filter(|_| core.cache.is_enabled())
             .map(|k| client_key(&service, opts.tenant_id.as_deref(), &versioned_method, k));
         // Fingerprint the params exactly as the server does; uuid and meta never
@@ -921,16 +963,13 @@ impl<T: Transport> Client<T> {
             return value;
         }
 
-        let retry_key = opts
-            .idempotency_key
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let mut opts = opts;
+        opts.idempotency_key = core.config.operation_key(&opts);
         let breaker_key = format!("{service}:{method}");
         core.breaker.before(&breaker_key)?;
 
         let attempt = |attempt: u32, deadline: CallDeadline| {
             let mut call = opts.clone();
-            call.idempotency_key = Some(retry_key.clone());
             call.headers
                 .insert(HEADER_ATTEMPT.to_owned(), attempt.to_string());
             let service = service.clone();
@@ -1076,10 +1115,14 @@ impl<T: Transport> Client<T> {
         let core = &self.inner.core;
         let budget = CallBudget::new(&core.config, &opts);
         let (retry, _) = core.config.policies(service, method, &opts)?;
+        // A one-way operation can be retried only with an application key.
+        let retry = if core.config.supplied_key(&opts).is_some() {
+            retry
+        } else {
+            RetryPolicy::disabled()
+        };
         let mut opts = opts;
-        if opts.idempotency_key.is_none() {
-            opts.idempotency_key = Some(uuid::Uuid::now_v7().to_string());
-        }
+        opts.idempotency_key = core.config.operation_key(&opts);
         let breaker_key = format!("{service}:{method}");
         core.breaker.before(&breaker_key)?;
         let send = &send;

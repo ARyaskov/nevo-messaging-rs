@@ -566,6 +566,81 @@ async fn shutdown_completes_with_a_saturated_handler_pool() {
 }
 
 #[tokio::test]
+async fn shutdown_drains_a_request_queued_behind_the_handler_limit() {
+    let url = require_nats!();
+    let service = unique("queued");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new(&service).route("echo", {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        move |_ctx: Context, body: Value| {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                if body == json!(1) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(body)
+            }
+        }
+    });
+    let request_subject = router.request_topic().to_owned();
+    let server = NatsServer::builder()
+        .router(router)
+        .servers([url.as_str()])
+        .concurrency(1)
+        .serve()
+        .await
+        .unwrap();
+    let transport = server.nats().client();
+    transport.flush().await.unwrap();
+    let statistics = transport.statistics();
+    let caller = client(&url, "frontend").await;
+    let query = |body: u32| {
+        let caller = caller.clone();
+        let service = service.clone();
+        tokio::spawn(async move { caller.query::<_, Value>(&service, "echo", &body).await })
+    };
+    let first = query(1);
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("the first handler did not start");
+    let baseline = statistics.in_messages.load(Ordering::Relaxed);
+    let queued = query(2);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while statistics.in_messages.load(Ordering::Relaxed) == baseline {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("NATS did not deliver the queued request");
+
+    let shutdown = tokio::spawn(server.shutdown());
+    // Keep the handler occupied until the broker observes the unsubscribe.
+    // Use a raw empty request so this probe cannot enter the held handler.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let probe = caller
+                .nats()
+                .request(request_subject.clone(), Default::default());
+            if let Ok(Err(err)) = tokio::time::timeout(Duration::from_millis(10), probe).await
+                && err.kind() == async_nats::RequestErrorKind::NoResponders
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the server stayed subscribed while waiting for the handler");
+    release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap(), json!(1));
+    assert_eq!(queued.await.unwrap().unwrap(), json!(2));
+    shutdown.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn shutdown_drains_an_accepted_inflight_request() {
     let url = require_nats!();
     let service = unique("user");

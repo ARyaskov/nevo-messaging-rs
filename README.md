@@ -196,3 +196,15 @@ duplicate. A key too large for its marker is rejected before execution.
 With a shared store the full result remains available there. Local entries
 and markers can be evicted under pressure or expire, and do not survive a
 restart.
+
+### Call budgets
+
+`timeout` is the total local operation budget, including preparation,
+transport waits, retry backoff and hedges. Use `attempt_timeout` to leave
+time for another attempt. The default `max_physical_calls` is three across
+all attempts and hedge copies. Configure these on the client or override
+them with `CallOptions`. Expiration cannot roll back remote work.
+
+Scatter collection returns replies received within the smaller of
+`max_wait` and the operation budget. Stream setup is deadline-bound,
+then `timeout` applies to each idle interval between replies.

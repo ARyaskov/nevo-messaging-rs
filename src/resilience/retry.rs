@@ -94,36 +94,48 @@ impl RetryPolicy {
         }
         Duration::from_nanos(rand::random_range(0..exp.as_nanos().max(1) as u64))
     }
+
+    pub(crate) async fn run_while<T, F, Fut>(
+        &self,
+        can_retry: impl Fn() -> bool,
+        mut attempt: F,
+    ) -> Result<T>
+    where
+        F: FnMut(u32) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        if !self.is_active() {
+            return attempt(1).await;
+        }
+        let mut n = 1;
+        loop {
+            match attempt(n).await {
+                Ok(value) => return Ok(value),
+                Err(err) if n < self.max_attempts && self.should_retry(&err) && can_retry() => {
+                    let delay = self.delay_for(n, &err);
+                    tracing::debug!(
+                        event = "client.retry",
+                        attempt = n,
+                        delay_ms = delay.as_millis() as u64,
+                        code = ?err.code(),
+                        "retrying after transient error"
+                    );
+                    tokio::time::sleep(delay).await;
+                    n += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 }
 
 /// Runs `attempt(n)` for `n = 1..=max_attempts`, sleeping between failures that the policy retries.
-pub async fn with_retry<T, F, Fut>(policy: &RetryPolicy, mut attempt: F) -> Result<T>
+pub async fn with_retry<T, F, Fut>(policy: &RetryPolicy, attempt: F) -> Result<T>
 where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    if !policy.is_active() {
-        return attempt(1).await;
-    }
-    let mut n = 1;
-    loop {
-        match attempt(n).await {
-            Ok(value) => return Ok(value),
-            Err(err) if n < policy.max_attempts && policy.should_retry(&err) => {
-                let delay = policy.delay_for(n, &err);
-                tracing::debug!(
-                    event = "client.retry",
-                    attempt = n,
-                    delay_ms = delay.as_millis() as u64,
-                    code = ?err.code(),
-                    "retrying after transient error"
-                );
-                tokio::time::sleep(delay).await;
-                n += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
+    policy.run_while(|| true, attempt).await
 }
 
 #[cfg(test)]

@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
@@ -14,6 +16,7 @@ use futures::Stream;
 use futures::stream::BoxStream;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::codec::Codec;
@@ -24,9 +27,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::filter::SubscriptionFilter;
 use crate::idempotency::{IdempotencyConfig, IdempotencyEntry, ResponseCache, client_key};
 use crate::metrics;
-use crate::resilience::{
-    CircuitBreaker, CircuitBreakerConfig, HedgePolicy, RetryPolicy, hedge, with_retry,
-};
+use crate::resilience::{CircuitBreaker, CircuitBreakerConfig, HedgePolicy, RetryPolicy, hedge};
 use crate::server::fingerprint;
 use crate::shutdown::Inflight;
 use crate::time::unix_millis;
@@ -45,7 +46,12 @@ pub struct CallOptions {
     pub idempotency_key: Option<String>,
     pub headers: HashMap<String, String>,
     pub tenant_id: Option<String>,
+    /// Total time allowed for the operation, including retries and waiting.
     pub timeout: Option<Duration>,
+    /// Time allowed for one attempt. Defaults to the operation's remaining time.
+    pub attempt_timeout: Option<Duration>,
+    /// Maximum physical sends across retries and hedges.
+    pub max_physical_calls: Option<u32>,
     pub chain_id: Option<String>,
     pub hedge: Option<HedgePolicy>,
     pub retry: Option<RetryPolicy>,
@@ -81,6 +87,16 @@ impl CallOptions {
         self
     }
 
+    pub fn attempt_timeout(mut self, timeout: Duration) -> Self {
+        self.attempt_timeout = Some(timeout);
+        self
+    }
+
+    pub fn max_physical_calls(mut self, max: u32) -> Self {
+        self.max_physical_calls = Some(max.max(1));
+        self
+    }
+
     pub fn chain_id(mut self, chain_id: impl Into<String>) -> Self {
         self.chain_id = Some(chain_id.into());
         self
@@ -104,7 +120,12 @@ pub struct ClientConfig {
     pub service_name: Option<String>,
     pub instance_id: String,
     pub auth_token: Option<String>,
+    /// Default total time allowed for an operation.
     pub timeout: Duration,
+    /// Default maximum duration for a single attempt, when configured.
+    pub attempt_timeout: Option<Duration>,
+    /// Default total limit on physical sends across retries and hedges.
+    pub max_physical_calls: u32,
     pub codec: Codec,
     pub compression: Compression,
     pub max_payload_bytes: usize,
@@ -125,6 +146,8 @@ impl Default for ClientConfig {
             instance_id: uuid::Uuid::new_v4().to_string(),
             auth_token: None,
             timeout: Duration::from_secs(20),
+            attempt_timeout: None,
+            max_physical_calls: 3,
             codec: Codec::default(),
             compression: Compression::default(),
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
@@ -163,6 +186,16 @@ impl ClientConfig {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn attempt_timeout(mut self, timeout: Duration) -> Self {
+        self.attempt_timeout = Some(timeout);
+        self
+    }
+
+    pub fn max_physical_calls(mut self, max: u32) -> Self {
+        self.max_physical_calls = max.max(1);
         self
     }
 
@@ -224,6 +257,132 @@ impl ClientConfig {
     pub fn discovery(mut self, config: DiscoveryConfig) -> Self {
         self.discovery = Some(config);
         self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CallDeadline {
+    started: Instant,
+    timeout: Duration,
+}
+
+impl CallDeadline {
+    pub(crate) fn new(timeout: Duration) -> Self {
+        Self {
+            started: Instant::now(),
+            timeout,
+        }
+    }
+
+    pub(crate) fn remaining(self, service: &str, method: &str) -> Result<Duration> {
+        let remaining = self.timeout.saturating_sub(self.started.elapsed());
+        if remaining.is_zero() {
+            return Err(self.error(service, method));
+        }
+        Ok(remaining)
+    }
+
+    pub(crate) fn attempt(
+        self,
+        timeout: Option<Duration>,
+        service: &str,
+        method: &str,
+    ) -> Result<Self> {
+        let Some(timeout) = timeout else {
+            return Ok(self);
+        };
+        let attempt = Self::new(timeout);
+        if timeout < self.remaining(service, method)? {
+            Ok(attempt)
+        } else {
+            Ok(self)
+        }
+    }
+
+    fn error(self, service: &str, method: &str) -> Error {
+        Error::timeout(service, method, self.timeout)
+    }
+
+    pub(crate) async fn run<T>(
+        self,
+        service: &str,
+        method: &str,
+        future: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.remaining(service, method)?;
+        let result = match self.started.checked_add(self.timeout) {
+            Some(deadline) => tokio::time::timeout_at(deadline, future)
+                .await
+                .map_err(|_| self.error(service, method))?,
+            None => future.await,
+        };
+        // Synchronous encoding and decoding can run past a Tokio timer's wakeup.
+        self.remaining(service, method)?;
+        result
+    }
+}
+
+struct CallBudget {
+    deadline: CallDeadline,
+    attempt_timeout: Option<Duration>,
+    remaining_calls: AtomicU32,
+}
+
+impl CallBudget {
+    fn new(config: &ClientConfig, opts: &CallOptions) -> Self {
+        Self {
+            deadline: CallDeadline::new(opts.timeout.unwrap_or(config.timeout)),
+            attempt_timeout: opts.attempt_timeout.or(config.attempt_timeout),
+            remaining_calls: AtomicU32::new(
+                opts.max_physical_calls
+                    .unwrap_or(config.max_physical_calls)
+                    .max(1),
+            ),
+        }
+    }
+
+    async fn execute<T, F, Fut>(
+        &self,
+        service: &str,
+        method: &str,
+        retry: &RetryPolicy,
+        hedge_policy: Option<HedgePolicy>,
+        attempt: F,
+    ) -> Result<T>
+    where
+        F: Fn(u32, CallDeadline) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let attempt = &attempt;
+        let remaining = || self.remaining_calls.load(Ordering::Relaxed);
+        self.deadline
+            .run(
+                service,
+                method,
+                retry.run_while(
+                    || remaining() > 0,
+                    |round| async move {
+                        let send = |_| async {
+                            let deadline =
+                                self.deadline
+                                    .attempt(self.attempt_timeout, service, method)?;
+                            // Each wave starts at most the remaining number of sends.
+                            self.remaining_calls.fetch_sub(1, Ordering::Relaxed);
+                            deadline
+                                .run(service, method, attempt(round, deadline))
+                                .await
+                        };
+                        match hedge_policy {
+                            Some(mut policy) => {
+                                policy.copies = policy.copies.min(remaining());
+                                hedge(policy, send).await
+                            }
+                            None => send(1).await,
+                        }
+                    },
+                ),
+            )
+            .await
     }
 }
 
@@ -655,10 +814,11 @@ impl<T: Transport> Client<T> {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let service = self.target(service)?;
         let core = &self.inner.core;
+        let budget = CallBudget::new(&core.config, &opts);
+        let service = self.target(service)?;
         let transport = &self.inner.transport;
-        let timeout = opts.timeout.unwrap_or(core.config.timeout);
+        budget.deadline.remaining(&service, method)?;
         // The cache key matches the server key's scope: target service, tenant,
         // versioned method and the idempotency key, so a tenant or version
         // change is always a miss instead of a replay.
@@ -682,6 +842,7 @@ impl<T: Transport> Client<T> {
             }
             None => None,
         };
+        budget.deadline.remaining(&service, method)?;
         if let Some(key) = &cache_key
             && let Some(entry) = core.cache.get(key)
         {
@@ -693,7 +854,9 @@ impl<T: Transport> Client<T> {
                     ),
                 ));
             }
-            return Core::unwrap_response(entry.codec, &entry.payload, &service);
+            let value = Core::unwrap_response(entry.codec, &entry.payload, &service);
+            budget.deadline.remaining(&service, method)?;
+            return value;
         }
 
         let retry_key = opts
@@ -708,7 +871,7 @@ impl<T: Transport> Client<T> {
             .unwrap_or_else(|| core.config.retry.clone());
         let hedge_policy = opts.hedge.or(core.config.hedge);
 
-        let attempt = |attempt: u32| {
+        let attempt = |attempt: u32, deadline: CallDeadline| {
             let mut call = opts.clone();
             call.idempotency_key = Some(retry_key.clone());
             call.headers
@@ -718,6 +881,7 @@ impl<T: Transport> Client<T> {
             let fingerprint = fingerprint.clone();
             async move {
                 let encoded = core.encode_request(method, params, MessageType::Query, &call)?;
+                let outbound = encoded.outbound();
                 let span = tracing::debug_span!(
                     "nevo.client.query",
                     service = %service,
@@ -725,13 +889,15 @@ impl<T: Transport> Client<T> {
                     uuid = %encoded.uuid,
                     attempt,
                 );
+                let timeout = deadline.remaining(&service, method)?;
                 let inbound = transport
-                    .request(&service, encoded.outbound(), timeout)
+                    .request(&service, outbound, timeout)
                     .instrument(span)
                     .await
                     .map_err(|err| remap_transport_error(err, &service, method, timeout))?;
                 let (codec, raw) = core.unpack(&inbound)?;
                 let value = Core::unwrap_response::<R>(codec, &raw, &service)?;
+                deadline.remaining(&service, method)?;
                 if let Some(key) = &cache_key {
                     core.cache.insert_for(
                         key,
@@ -767,15 +933,9 @@ impl<T: Transport> Client<T> {
             }
         };
 
-        let attempt = &attempt;
         let result = core
             .inflight
-            .track(with_retry(&retry, |n| async move {
-                match hedge_policy {
-                    Some(policy) => hedge(policy, |_| attempt(n)).await,
-                    None => attempt(n).await,
-                }
-            }))
+            .track(budget.execute(&service, method, &retry, hedge_policy, attempt))
             .await;
         match &result {
             Ok(_) => core.breaker.on_success(&breaker_key),
@@ -808,7 +968,7 @@ impl<T: Transport> Client<T> {
             params,
             MessageType::Emit,
             opts,
-            |encoded| self.inner.transport.send(&service, encoded.outbound()),
+            |outbound| self.inner.transport.send(&service, outbound),
         )
         .await
     }
@@ -837,11 +997,7 @@ impl<T: Transport> Client<T> {
             params,
             MessageType::Sub,
             opts,
-            |encoded| {
-                self.inner
-                    .transport
-                    .publish(&service, method, encoded.outbound())
-            },
+            |outbound| self.inner.transport.publish(&service, method, outbound),
         )
         .await
     }
@@ -857,10 +1013,11 @@ impl<T: Transport> Client<T> {
     ) -> Result<()>
     where
         P: Serialize + ?Sized,
-        F: Fn(&Encoded) -> Fut,
+        F: Fn(Outbound) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
         let core = &self.inner.core;
+        let budget = CallBudget::new(&core.config, &opts);
         let mut opts = opts;
         if opts.idempotency_key.is_none() {
             opts.idempotency_key = Some(uuid::Uuid::now_v7().to_string());
@@ -871,12 +1028,18 @@ impl<T: Transport> Client<T> {
             .retry
             .clone()
             .unwrap_or_else(|| core.config.retry.clone());
+        let send = &send;
+        let opts = &opts;
         let result = core
             .inflight
-            .track(with_retry(&retry, |_| async {
-                let encoded = core.encode_request(method, params, kind, &opts)?;
-                send(&encoded).await
-            }))
+            .track(
+                budget.execute(service, method, &retry, None, |_, deadline| async move {
+                    let encoded = core.encode_request(method, params, kind, opts)?;
+                    let outbound = encoded.outbound();
+                    deadline.remaining(service, method)?;
+                    send(outbound).await
+                }),
+            )
             .await;
         match &result {
             Ok(_) => core.breaker.on_success(&breaker_key),
@@ -896,13 +1059,20 @@ impl<T: Transport> Client<T> {
         params: &P,
         opts: CallOptions,
     ) -> Result<()> {
-        let encoded =
-            self.inner
-                .core
-                .encode_request(method, params, MessageType::Broadcast, &opts)?;
-        self.inner
-            .transport
-            .broadcast(method, encoded.outbound())
+        let core = &self.inner.core;
+        let deadline = CallDeadline::new(opts.timeout.unwrap_or(core.config.timeout));
+        let deadline = deadline.attempt(
+            opts.attempt_timeout.or(core.config.attempt_timeout),
+            BROADCAST_TOPIC,
+            method,
+        )?;
+        deadline
+            .run(BROADCAST_TOPIC, method, async {
+                let encoded = core.encode_request(method, params, MessageType::Broadcast, &opts)?;
+                let outbound = encoded.outbound();
+                deadline.remaining(BROADCAST_TOPIC, method)?;
+                self.inner.transport.broadcast(method, outbound).await
+            })
             .await
     }
 

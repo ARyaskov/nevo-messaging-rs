@@ -10,13 +10,16 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::{Nats, NatsAuth, NatsConfig, from_message, subject, to_header_map};
-use crate::client::{CallOptions, Client, ClientConfig, Core, Subscription, Unpacker};
+use crate::client::{
+    CallDeadline, CallOptions, Client, ClientConfig, Core, Subscription, Unpacker,
+};
 use crate::codec::Codec;
 use crate::compression::Compression;
 use crate::discovery::DiscoveryConfig;
 use crate::error::{Error, ErrorCode, Result};
 use crate::idempotency::IdempotencyConfig;
 use crate::resilience::{CircuitBreakerConfig, HedgePolicy, RetryPolicy};
+use crate::transport::Outbound;
 use crate::wire::{
     HEADER_STREAM, HEADER_STREAM_END, HEADER_STREAM_REPLY_TO, MessageType, RequestHead,
 };
@@ -112,6 +115,16 @@ impl NatsClientBuilder {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.client = self.client.timeout(timeout);
+        self
+    }
+
+    pub fn attempt_timeout(mut self, timeout: Duration) -> Self {
+        self.client = self.client.attempt_timeout(timeout);
+        self
+    }
+
+    pub fn max_physical_calls(mut self, max: u32) -> Self {
+        self.client = self.client.max_physical_calls(max);
         self
     }
 
@@ -335,7 +348,37 @@ impl Client<Nats> {
         self.transport().jetstream(self.config().codec)
     }
 
-    /// Scatter/gather: every responder on the service subject may reply; error replies are dropped.
+    async fn open_reply_inbox(
+        &self,
+        subject: String,
+        inbox: String,
+        outbound: Outbound,
+        check_deadline: impl Fn() -> Result<Duration>,
+    ) -> Result<async_nats::Subscriber> {
+        let nats = self.nats();
+        let headers = to_header_map(&outbound.headers);
+        check_deadline()?;
+        let subscriber = nats
+            .subscribe(inbox.clone())
+            .await
+            .map_err(super::subscribe_error)?;
+        check_deadline()?;
+        match headers {
+            Some(headers) => {
+                nats.publish_with_reply_and_headers(subject, inbox, headers, outbound.payload)
+                    .await
+            }
+            None => {
+                nats.publish_with_reply(subject, inbox, outbound.payload)
+                    .await
+            }
+        }
+        .map_err(super::publish_error)?;
+        Ok(subscriber)
+    }
+
+    /// Scatter/gather: every responder on the service subject may reply.
+    /// Error replies are dropped. Expiration during collection returns the responses so far.
     pub async fn request_many<P, R>(
         &self,
         service: &str,
@@ -347,40 +390,35 @@ impl Client<Nats> {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let service = self.target(service)?;
         let core = self.core();
-        let encoded = core.encode_request(method, params, MessageType::Query, &opts.call)?;
-        let nats = self.nats();
-        let inbox = nats.new_inbox();
-        let mut subscriber = nats
-            .subscribe(inbox.clone())
-            .await
-            .map_err(super::subscribe_error)?;
-        let outbound = encoded.outbound();
-        let mut subject = subject::request_subject(&service);
-        if !opts.legacy_subject {
-            subject = super::subject::scatter_subject(&subject);
-        }
-        match to_header_map(&outbound.headers) {
-            Some(headers) => {
-                nats.publish_with_reply_and_headers(subject, inbox, headers, outbound.payload)
-                    .await
-            }
-            None => {
-                nats.publish_with_reply(subject, inbox, outbound.payload)
-                    .await
-            }
-        }
-        .map_err(super::publish_error)?;
-
-        let max_wait = opts
-            .max_wait
-            .or(opts.call.timeout)
-            .unwrap_or(core.config.timeout);
-        let deadline = tokio::time::Instant::now() + max_wait;
+        let timeout = opts.call.timeout.unwrap_or(core.config.timeout);
+        let deadline = CallDeadline::new(opts.max_wait.map_or(timeout, |wait| wait.min(timeout)));
+        let service = self.target(service)?;
+        let setup = deadline.attempt(
+            opts.call.attempt_timeout.or(core.config.attempt_timeout),
+            &service,
+            method,
+        )?;
+        let mut subscriber = setup
+            .run(&service, method, async {
+                let encoded =
+                    core.encode_request(method, params, MessageType::Query, &opts.call)?;
+                let mut subject = subject::request_subject(&service);
+                if !opts.legacy_subject {
+                    subject = super::subject::scatter_subject(&subject);
+                }
+                self.open_reply_inbox(subject, self.nats().new_inbox(), encoded.outbound(), || {
+                    setup.remaining(&service, method)
+                })
+                .await
+            })
+            .await?;
         let mut results = Vec::new();
         while results.len() < opts.max_messages.max(1) {
-            let message = match tokio::time::timeout_at(deadline, subscriber.next()).await {
+            let message = match deadline
+                .run(&service, method, async { Ok(subscriber.next().await) })
+                .await
+            {
                 Ok(Some(message)) => message,
                 _ => break,
             };
@@ -391,12 +429,17 @@ impl Client<Nats> {
             let decoded = core
                 .unpack(&inbound)
                 .and_then(|(codec, raw)| Core::unwrap_response::<R>(codec, &raw, &service));
+            if deadline.remaining(&service, method).is_err() {
+                break;
+            }
             match decoded {
                 Ok(value) => results.push(value),
                 Err(err) => tracing::debug!(event = "nats.request_many.skipped", error = %err),
             }
         }
-        let _ = subscriber.unsubscribe().await;
+        if let Ok(remaining) = deadline.remaining(&service, method) {
+            let _ = tokio::time::timeout(remaining, subscriber.unsubscribe()).await;
+        }
         Ok(results)
     }
 
@@ -416,6 +459,7 @@ impl Client<Nats> {
     }
 
     /// A request whose responder streams several replies to a dedicated inbox.
+    /// The timeout bounds setup and each idle interval between replies.
     pub async fn query_stream<P, R>(
         &self,
         service: &str,
@@ -427,34 +471,33 @@ impl Client<Nats> {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let service = self.target(service)?;
         let core = self.core();
-        let nats = self.nats();
-        let inbox = nats.new_inbox();
         let timeout = opts.timeout.unwrap_or(core.config.timeout);
+        let deadline = CallDeadline::new(timeout);
+        let service = self.target(service)?;
+        let setup = deadline.attempt(
+            opts.attempt_timeout.or(core.config.attempt_timeout),
+            &service,
+            method,
+        )?;
+        let inbox = self.nats().new_inbox();
         let mut opts = opts;
         opts.headers
             .insert(HEADER_STREAM.to_owned(), "1".to_owned());
         opts.headers
             .insert(HEADER_STREAM_REPLY_TO.to_owned(), inbox.clone());
-        let encoded = core.encode_request(method, params, MessageType::Query, &opts)?;
-        let subscriber = nats
-            .subscribe(inbox.clone())
-            .await
-            .map_err(super::subscribe_error)?;
-        let outbound = encoded.outbound();
-        let subject = subject::request_subject(&service);
-        match to_header_map(&outbound.headers) {
-            Some(headers) => {
-                nats.publish_with_reply_and_headers(subject, inbox, headers, outbound.payload)
-                    .await
-            }
-            None => {
-                nats.publish_with_reply(subject, inbox, outbound.payload)
-                    .await
-            }
-        }
-        .map_err(super::publish_error)?;
+        let subscriber = setup
+            .run(&service, method, async {
+                let encoded = core.encode_request(method, params, MessageType::Query, &opts)?;
+                self.open_reply_inbox(
+                    subject::request_subject(&service),
+                    inbox,
+                    encoded.outbound(),
+                    || setup.remaining(&service, method),
+                )
+                .await
+            })
+            .await?;
         Ok(QueryStream {
             subscriber,
             idle: Box::pin(tokio::time::sleep(timeout)),

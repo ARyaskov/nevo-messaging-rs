@@ -1198,14 +1198,10 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn discovered(&self) -> Vec<DiscoveryEntry> {
-        self.inner
-            .discovery
-            .as_ref()
-            .map(|d| {
-                d.registry.prune();
-                d.registry.list()
-            })
-            .unwrap_or_default()
+        self.inner.discovery.as_ref().map_or_default(|d| {
+            d.registry.prune();
+            d.registry.list()
+        })
     }
 
     pub fn is_service_available(&self, service: &str) -> bool {

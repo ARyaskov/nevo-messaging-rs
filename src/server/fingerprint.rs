@@ -195,9 +195,7 @@ pub struct Fingerprint(pub String);
 impl<'de> Deserialize<'de> for Fingerprint {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let digest = deserializer.deserialize_any(HashVisitor)?;
-        Ok(Self(
-            digest.iter().take(16).map(|b| format!("{b:02x}")).collect(),
-        ))
+        Ok(Self(crate::hex::lower(&digest[..16])))
     }
 }
 

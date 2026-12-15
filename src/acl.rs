@@ -257,7 +257,7 @@ impl AccessControl {
         token: &str,
     ) -> Result<Option<Claims>> {
         let digest = Sha256::digest(token.as_bytes());
-        let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let key = crate::hex::lower(&digest);
         let now = Instant::now();
         if let Some(cached) = self.token_cache.lock().unwrap().get(&key)
             && now < cached.expires_at

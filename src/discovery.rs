@@ -234,15 +234,11 @@ impl DiscoveryRegistry {
 
     pub fn list_service(&self, service: &str) -> Vec<DiscoveryEntry> {
         let inner = self.inner.lock().unwrap();
-        inner
-            .by_service
-            .get(service)
-            .map(|keys| {
-                keys.iter()
-                    .filter_map(|k| inner.entries.get(k).cloned())
-                    .collect()
-            })
-            .unwrap_or_default()
+        inner.by_service.get(service).map_or_default(|keys| {
+            keys.iter()
+                .filter_map(|k| inner.entries.get(k).cloned())
+                .collect()
+        })
     }
 
     pub fn is_available(&self, service: &str) -> bool {

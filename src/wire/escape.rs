@@ -33,7 +33,7 @@ pub fn may_contain_sentinel(bytes: &[u8]) -> bool {
 pub fn is_bigint_sentinel(value: &str) -> bool {
     value
         .strip_prefix(BIGINT_SENTINEL)
-        .map(|digits| digits.strip_prefix('-').unwrap_or(digits))
+        .map(|digits| digits.trim_prefix('-'))
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 

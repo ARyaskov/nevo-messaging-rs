@@ -29,7 +29,7 @@ touching them.
 
 ## Requirements
 
-- Rust 1.95 or newer (edition 2024).
+- Rust 1.100.1 or newer (edition 2024).
 - A NATS 2.x server; enable JetStream (`nats-server -js`) for the JetStream helpers.
 
 ```toml

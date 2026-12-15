@@ -22,7 +22,7 @@ pub struct ParseBigIntError(String);
 impl BigInt {
     /// Parses an optionally signed decimal literal; a `@@nevo:bigint:` prefix is tolerated.
     pub fn parse(input: &str) -> Result<Self, ParseBigIntError> {
-        let literal = input.strip_prefix(BIGINT_SENTINEL).unwrap_or(input);
+        let literal = input.trim_prefix(BIGINT_SENTINEL);
         let (negative, body) = match literal.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, literal),
@@ -141,9 +141,18 @@ impl Serialize for Sentinel<'_> {
     }
 }
 
+// Keep the newtype marker for both owned BigInts and stack-formatted integers.
+struct WireDigits<'a>(&'a str);
+
+impl Serialize for WireDigits<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_newtype_struct(BIGINT_NEWTYPE, &Sentinel(self.0))
+    }
+}
+
 impl Serialize for BigInt {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_newtype_struct(BIGINT_NEWTYPE, &Sentinel(&self.digits))
+        WireDigits(&self.digits).serialize(serializer)
     }
 }
 
@@ -199,7 +208,8 @@ macro_rules! with_module {
             use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
             pub fn serialize<S: Serializer>(value: &$t, serializer: S) -> Result<S::Ok, S::Error> {
-                BigInt::from(*value).serialize(serializer)
+                let mut buffer = std::fmt::NumBuffer::new();
+                super::WireDigits(value.format_into(&mut buffer)).serialize(serializer)
             }
 
             pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<$t, D::Error> {
@@ -217,7 +227,10 @@ macro_rules! with_module {
                 value: &Option<$t>,
                 serializer: S,
             ) -> Result<S::Ok, S::Error> {
-                value.map(BigInt::from).serialize(serializer)
+                let mut buffer = std::fmt::NumBuffer::new();
+                value
+                    .map(|n| super::WireDigits(n.format_into(&mut buffer)))
+                    .serialize(serializer)
             }
 
             pub fn deserialize<'de, D: Deserializer<'de>>(
@@ -246,6 +259,7 @@ mod tests {
         assert_eq!(BigInt::parse("-0").unwrap().as_str(), "0");
         assert_eq!(BigInt::parse("-12").unwrap().as_str(), "-12");
         assert_eq!(BigInt::parse("@@nevo:bigint:99").unwrap().as_str(), "99");
+        assert!(BigInt::parse("@@nevo:bigint:@@nevo:bigint:1").is_err());
         assert!(BigInt::parse("12n").is_err());
         assert!(BigInt::parse("").is_err());
         assert!(BigInt::parse("-").is_err());
@@ -270,6 +284,37 @@ mod tests {
         assert_eq!(from_number.as_str(), "123");
         let from_float: BigInt = serde_json::from_str("1e3").unwrap();
         assert_eq!(from_float.as_str(), "1000");
+    }
+
+    #[test]
+    fn primitive_adapters_match_owned_bigints_at_integer_limits() {
+        use crate::Codec;
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Limits(
+            #[serde(with = "as_i64")] i64,
+            #[serde(with = "as_u64")] u64,
+            #[serde(with = "as_i128_opt")] Option<i128>,
+            #[serde(with = "as_u128_opt")] Option<u128>,
+            #[serde(with = "as_i64_opt")] Option<i64>,
+        );
+
+        let row = Limits(i64::MIN, u64::MAX, Some(i128::MIN), Some(u128::MAX), None);
+        let owned = (
+            BigInt::from(i64::MIN),
+            BigInt::from(u64::MAX),
+            Some(BigInt::from(i128::MIN)),
+            Some(BigInt::from(u128::MAX)),
+            None::<BigInt>,
+        );
+        let check = |codec: Codec| {
+            let encoded = codec.encode(&row).unwrap();
+            assert_eq!(encoded, codec.encode(&owned).unwrap());
+            assert_eq!(codec.decode::<Limits>(&encoded).unwrap(), row);
+        };
+        check(Codec::Json);
+        #[cfg(feature = "msgpack")]
+        check(Codec::MsgPack);
     }
 
     #[test]

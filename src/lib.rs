@@ -14,6 +14,7 @@ pub mod dlq;
 pub mod error;
 pub mod filter;
 pub mod health;
+mod hex;
 pub mod idempotency;
 mod lru;
 pub mod metrics;

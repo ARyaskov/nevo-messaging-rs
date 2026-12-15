@@ -34,7 +34,7 @@ touching them.
 
 ```toml
 [dependencies]
-nevo-messaging = "0.3"
+nevo-messaging = "2.8.0"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```

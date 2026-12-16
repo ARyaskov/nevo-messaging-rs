@@ -1,9 +1,11 @@
 """Check the immutable event commit and skip versions already on crates.io."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
+import time
 import tomllib
 
 CRATE = "nevo-messaging"
@@ -40,14 +42,33 @@ def needs_publish(version, index):
     return version not in versions
 
 
-def main():
-    with Path("Cargo.toml").open("rb") as manifest:
-        package = tomllib.load(manifest)["package"]
-    check_tag(package, os.environ["GITHUB_REF_NAME"])
+def missing_from_index(version):
     index = subprocess.check_output(
         ["curl", "-fsS", "--retry", "3", "--max-time", "30", INDEX], text=True
     )
-    publish = needs_publish(package["version"], index)
+    return needs_publish(version, index)
+
+
+def wait_for_index(version):
+    deadline = time.monotonic() + 180
+    while missing_from_index(version):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{CRATE} {version} is still missing from the index")
+        time.sleep(5)
+    print(f"Confirmed {CRATE} {version} in the crates.io index.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wait-for-index", action="store_true")
+    args = parser.parse_args()
+    with Path("Cargo.toml").open("rb") as manifest:
+        package = tomllib.load(manifest)["package"]
+    check_tag(package, os.environ["GITHUB_REF_NAME"])
+    if args.wait_for_index:
+        wait_for_index(package["version"])
+        return
+    publish = missing_from_index(package["version"])
     if not publish:
         print(f"{CRATE} {package['version']} is already published. Skipping upload.")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:

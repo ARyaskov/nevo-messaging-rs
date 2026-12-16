@@ -33,13 +33,21 @@ exchanges it for a short-lived crates.io token. No long-lived Cargo secret is ne
 4. Monitor **Publish to crates.io** in Actions. Approve the environment if configured.
    Confirm the version on [crates.io](https://crates.io/crates/nevo-messaging).
 
-The tag must point to the event commit and that commit must be reachable from
-`origin/main`. Publication requires a successful dry run and the full CI workflow,
-including RustSec checks of the locked and freshly resolved dependencies and
-interoperability with both the published and current TypeScript peer.
+Tag a commit that was the tip of a push to `main`. The tag must resolve to the
+event commit and remain reachable from `origin/main`. The release workflow
+waits up to 45 minutes for the latest `ci.yml` push run on that exact commit.
+All jobs must pass, including both TypeScript peers, the platform matrix and the
+locked dependency audit. Pull request, scheduled and manual runs do not qualify.
+If CI fails, fix the failure or rerun the failed checks before retrying publication.
 
-Runs for the same tag are serialized. The registry is checked before CI and
-again before authentication. Existing versions are skipped. A yanked version,
+A new version still requires a locked dry run and a fresh RustSec audit of the
+dependencies downstream users resolve. Only the audit checkout updates the lockfile.
+The upload job uses a separate clean checkout of the same commit.
+
+Runs for the same tag are serialized through registry confirmation. After an
+upload the workflow waits for the version to appear in the sparse index.
+The registry is checked before waiting for CI and again before authentication.
+Existing versions are skipped. A yanked version,
 an unavailable index or a mismatched tag stops the workflow. After a transient
 failure, rerun the failed jobs for the same commit. Use a new version for changes
 to published code.

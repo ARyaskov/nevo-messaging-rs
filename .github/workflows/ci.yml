@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  workflow_call:
   # Weekly run surfaces newly published RustSec/GitHub advisories even without pushes.
   schedule:
     - cron: "23 4 * * 1"
@@ -206,7 +205,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-audit@0.23.0,cargo-deny@0.22.3
 
@@ -225,10 +224,10 @@ jobs:
         if: "!cancelled() && steps.locked.outcome == 'success'"
         run: cargo deny --locked --config "$RUNNER_TEMP/ci-deny.toml" check advisories bans licenses sources
 
-      # Audit the graph downstream users resolve on scheduled, manual and release runs.
+      # Audit the graph downstream users resolve on scheduled and manual runs.
       - name: Resolve current dependencies and re-evaluate the RustSec policy
         id: fresh
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           cargo update
           python3 .github/scripts/rustsec.py

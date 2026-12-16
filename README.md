@@ -34,10 +34,21 @@ touching them.
 
 ```toml
 [dependencies]
-nevo-messaging = "2.8.0"
+nevo-messaging = "2.8.1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
+
+### Upgrading from 2.8.0
+
+If you pass a client to `Nats::from_client` or `with_connection`, or use the
+client returned by `nats()`, update your direct `async-nats` dependency to
+`0.53`. Clients from 0.52 and 0.53 are different Rust types. Review the
+[upstream TLS and discovery changes](https://github.com/nats-io/nats.rs/blob/async-nats/v0.53.0/async-nats/CHANGELOG.md)
+before upgrading clusters that mix TLS and plaintext endpoints.
+
+With the optional `metrics` feature, use a recorder compatible with
+`metrics` 0.25 so the application and this crate share the same facade.
 
 ## A service
 
